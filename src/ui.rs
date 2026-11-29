@@ -43,6 +43,21 @@ fn left_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         )
 }
 
+fn muted_left_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
+    let label = label.into();
+    Button::new(id)
+        .ghost()
+        .accessibility_label(label.clone())
+        .child(
+            div()
+                .w_full()
+                .overflow_hidden()
+                .text_ellipsis()
+                .text_color(cx.theme().muted_foreground)
+                .child(label),
+        )
+}
+
 fn artwork_button(id: impl Into<ElementId>, url: Option<&str>, label: String, cx: &App) -> Button {
     let image = match url {
         Some(url) => img(SharedString::from(url.to_owned()))
@@ -934,6 +949,21 @@ impl SoundCumulus {
             cx.notify();
         }
     }
+    fn seek_to_comment(&mut self, timestamp: u64, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(duration) = self
+            .selected
+            .as_ref()
+            .and_then(|track| track.duration)
+            .filter(|duration| *duration > 0)
+        {
+            let fraction = (timestamp as f64 / duration as f64).clamp(0., 1.) as f32;
+            self.seek_fraction(fraction, cx);
+            self.seek_slider
+                .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+            self.detail_seek_slider
+                .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+        }
+    }
     fn shift_queue(&mut self, forward: bool, cx: &mut Context<Self>) {
         let index = if forward {
             self.queue_index.saturating_add(1)
@@ -1013,12 +1043,102 @@ impl SoundCumulus {
         })
         .detach();
     }
+    fn comment_row(
+        &self,
+        comment: &Comment,
+        index: usize,
+        prefix: &'static str,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let author = comment.user.clone();
+        let avatar_author = author.clone();
+        let name_author = author.clone();
+        let key = format!("{prefix}-comment-{}-{index}", comment.id.unwrap_or(0));
+        let avatar = match author.avatar_url.as_ref() {
+            Some(url) => img(SharedString::from(url.clone()))
+                .size_10()
+                .rounded_full()
+                .into_any_element(),
+            None => div()
+                .size_10()
+                .rounded_full()
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(IconName::UserRound)
+                .into_any_element(),
+        };
+        let mut header = div().flex().items_center().gap_1().min_w_0().child(
+            Button::new(SharedString::from(format!("{key}-author")))
+                .ghost()
+                .h_6()
+                .px_0()
+                .min_w_0()
+                .accessibility_label(format!("Open {}", author.username))
+                .child(
+                    div()
+                        .overflow_hidden()
+                        .text_ellipsis()
+                        .font_semibold()
+                        .child(author.username),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_artist(name_author.clone(), cx);
+                })),
+        );
+        if let Some(timestamp) = comment.timestamp {
+            header = header
+                .child(div().text_color(cx.theme().muted_foreground).child("·"))
+                .child(
+                    Button::new(SharedString::from(format!("{key}-time")))
+                        .ghost()
+                        .h_6()
+                        .px_0()
+                        .flex_shrink_0()
+                        .accessibility_label(format!("Seek to {}", time(Some(timestamp))))
+                        .child(
+                            div()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(time(Some(timestamp))),
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.seek_to_comment(timestamp, window, cx);
+                        })),
+                );
+        }
+        div()
+            .flex()
+            .items_start()
+            .gap_3()
+            .child(
+                Button::new(SharedString::from(format!("{key}-avatar")))
+                    .ghost()
+                    .p_0()
+                    .size_10()
+                    .flex_shrink_0()
+                    .accessibility_label(format!("Open {}", avatar_author.username))
+                    .child(avatar)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_artist(avatar_author.clone(), cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(header)
+                    .child(div().child(comment.body.clone())),
+            )
+    }
     fn waveform(
         &self,
         height: f32,
         detail: bool,
         window: &Window,
-        cx: &Context<Self>,
+        cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let max = self.waveform.iter().copied().max().unwrap_or(1).max(1) as f32;
         let progress = self
@@ -1095,9 +1215,10 @@ impl SoundCumulus {
             .relative()
             .w_full()
             .flex_shrink_0()
-            .when(focus.is_focused(window), |wave| {
-                wave.border_1().border_color(cx.theme().ring)
-            })
+            .when(
+                focus.is_focused(window) && window.last_input_was_keyboard(),
+                |wave| wave.border_1().border_color(cx.theme().ring),
+            )
             .child(
                 WaveSlider::new(state)
                     .w_full()
@@ -1152,15 +1273,7 @@ impl SoundCumulus {
                             .border_color(cx.theme().border)
                             .bg(cx.theme().popover.opacity(1.))
                             .text_sm()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .child(div().font_semibold().child(comment.user.username.clone()))
-                            .child(
-                                div()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(comment.body.clone()),
-                            )
+                            .child(self.comment_row(comment, index, "popup", cx))
                             .with_animation(
                                 SharedString::from(format!(
                                     "comment-{index}-{}",
@@ -1338,11 +1451,11 @@ impl SoundCumulus {
                                 )),
                             )
                             .child(
-                                left_button(
+                                muted_left_button(
                                     SharedString::from(format!("artist-{}", track.key())),
                                     track.user.username.clone(),
+                                    cx,
                                 )
-                                .text_color(cx.theme().muted_foreground)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.open_artist(artist.clone(), cx),
                                 )),
@@ -1921,11 +2034,16 @@ impl SoundCumulus {
                                     .gap_2()
                                     .child(div().text_3xl().font_bold().child(track.title.clone()))
                                     .child(
-                                        left_button("track-artist", track.user.username.clone())
-                                            .text_color(cx.theme().muted_foreground)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                        muted_left_button(
+                                            "track-artist",
+                                            track.user.username.clone(),
+                                            cx,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
                                                 this.open_artist(artist.clone(), cx)
-                                            })),
+                                            }),
+                                        ),
                                     )
                                     .child(div().flex_1())
                                     .child(
@@ -1973,41 +2091,13 @@ impl SoundCumulus {
                                 .child("No comments to show"),
                         );
                     }
-                    for comment in &self.comments {
+                    for (index, comment) in self.comments.iter().enumerate() {
                         content = content.child(
                             div()
                                 .py_3()
                                 .border_b_1()
                                 .border_color(cx.theme().border)
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child({
-                                    let timestamp = comment.timestamp;
-                                    Button::new(SharedString::from(format!(
-                                        "comment-{}-{}-{}",
-                                        comment.id.unwrap_or(0),
-                                        comment.user.key(),
-                                        timestamp.unwrap_or(0)
-                                    )))
-                                    .ghost()
-                                    .justify_start()
-                                    .label(format!(
-                                        "{}  ·  {}",
-                                        comment.user.username,
-                                        time(timestamp)
-                                    ))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(ms) = timestamp {
-                                            #[cfg(target_os = "macos")]
-                                            this.player.seek(ms as f64 / 1000.);
-                                            this.position = ms as f64 / 1000.;
-                                            this.comment_timeline.reset(ms);
-                                            cx.notify();
-                                        }
-                                    }))
-                                })
-                                .child(comment.body.clone()),
+                                .child(self.comment_row(comment, index, "detail", cx)),
                         );
                     }
                 }
