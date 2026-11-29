@@ -34,6 +34,27 @@ impl LoginView {
         }
     }
 
+    pub fn clear_session() {
+        // Only cookies belonging to SoundCloud's domains are removed from this app's store.
+        unsafe {
+            let store: Retained<AnyObject> =
+                msg_send![class!(WKWebsiteDataStore), defaultDataStore];
+            let cookie_store: Retained<AnyObject> = msg_send![&*store, httpCookieStore];
+            let store_for_callback = cookie_store.clone();
+            let completion = block2::RcBlock::new(
+                move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
+                    for cookie in cookies.as_ref().iter() {
+                        let domain = cookie.domain().to_string();
+                        if domain == "soundcloud.com" || domain.ends_with(".soundcloud.com") {
+                            let _: () = msg_send![&*store_for_callback, deleteCookie: &*cookie, completionHandler: std::ptr::null::<AnyObject>()];
+                        }
+                    }
+                },
+            );
+            let _: () = msg_send![&*cookie_store, getAllCookies: &*completion];
+        }
+    }
+
     pub fn scan_cookies(&self, sender: UnboundedSender<String>) {
         // WebKit delivers the completion on the main thread. Only the SoundCloud
         // session cookie is forwarded, and it is never logged or persisted here.

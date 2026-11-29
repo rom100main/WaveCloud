@@ -49,6 +49,20 @@ impl Player {
             }
         }
     }
+    pub fn set_volume(&self, volume: f32) {
+        unsafe {
+            let _: () = msg_send![&*self.player, setVolume: volume.clamp(0., 1.)];
+        }
+    }
+    pub fn failed(&self) -> bool {
+        unsafe {
+            let item: Option<Retained<AnyObject>> = msg_send![&*self.player, currentItem];
+            item.is_some_and(|item| {
+                let status: isize = msg_send![&*item, status];
+                status == 2
+            })
+        }
+    }
     pub fn seek(&self, seconds: f64) {
         unsafe {
             let time = CMTime::with_seconds(seconds, 600);
