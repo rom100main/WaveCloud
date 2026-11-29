@@ -7,7 +7,7 @@ use crate::api::Comment;
 #[derive(Default)]
 pub struct CommentTimeline {
     last_position_ms: Option<u64>,
-    shown: Option<(usize, Duration)>,
+    shown: Option<(usize, Duration, Option<Duration>)>,
     pending: VecDeque<usize>,
 }
 
@@ -42,23 +42,26 @@ impl CommentTimeline {
         self.pending
             .extend(crossed.into_iter().map(|(_, index)| index));
         self.last_position_ms = Some(position_ms);
-        if let Some((_, started)) = self.shown {
+        if let Some((index, started, closing)) = self.shown {
             let elapsed = now.saturating_sub(started);
-            // The player samples every 100 ms, so start expiry one tick before
-            // four seconds to keep the on-screen lifetime within the limit.
-            if elapsed >= Duration::from_millis(3900)
+            if let Some(closing) = closing {
+                if now.saturating_sub(closing) >= Duration::from_millis(200) {
+                    self.shown = None;
+                }
+            } else if elapsed >= Duration::from_millis(3700)
                 || (!self.pending.is_empty() && elapsed >= Duration::from_secs(1))
             {
-                self.shown = None;
+                self.shown = Some((index, started, Some(now)));
             }
         }
         if self.shown.is_none() {
-            self.shown = self.pending.pop_front().map(|index| (index, now));
+            self.shown = self.pending.pop_front().map(|index| (index, now, None));
         }
     }
 
-    pub fn active(&self) -> Option<usize> {
-        self.shown.map(|(index, _)| index)
+    pub fn active(&self) -> Option<(usize, bool)> {
+        self.shown
+            .map(|(index, _, closing)| (index, closing.is_some()))
     }
 }
 
@@ -77,19 +80,20 @@ mod tests {
         let items = comments(&[1000, 1200]);
         timeline.reset(0);
         timeline.update(1000, Duration::ZERO, &items);
-        assert_eq!(timeline.active(), Some(0));
+        assert_eq!(timeline.active(), Some((0, false)));
         timeline.update(1200, Duration::from_millis(200), &items);
-        assert_eq!(timeline.active(), Some(0));
+        assert_eq!(timeline.active(), Some((0, false)));
         timeline.update(2000, Duration::from_secs(1), &items);
-        assert_eq!(timeline.active(), Some(1));
+        assert_eq!(timeline.active(), Some((0, true)));
+        timeline.update(2200, Duration::from_millis(1200), &items);
+        assert_eq!(timeline.active(), Some((1, false)));
         timeline.update(3500, Duration::from_millis(2500), &items);
         timeline.update(4800, Duration::from_millis(3800), &items);
-        assert_eq!(timeline.active(), Some(1));
+        assert_eq!(timeline.active(), Some((1, false)));
         timeline.update(4900, Duration::from_millis(3900), &items);
-        assert_eq!(timeline.active(), Some(1));
-        timeline.update(5800, Duration::from_millis(4800), &items);
-        assert_eq!(timeline.active(), Some(1));
         timeline.update(5900, Duration::from_millis(4900), &items);
+        assert_eq!(timeline.active(), Some((1, true)));
+        timeline.update(6100, Duration::from_millis(5100), &items);
         assert_eq!(timeline.active(), None);
     }
 
@@ -101,6 +105,6 @@ mod tests {
         timeline.update(1000, Duration::ZERO, &items);
         timeline.reset(3500);
         timeline.update(4000, Duration::from_secs(1), &items);
-        assert_eq!(timeline.active(), Some(1));
+        assert_eq!(timeline.active(), Some((1, false)));
     }
 }

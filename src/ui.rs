@@ -707,11 +707,7 @@ impl SoundCumulus {
                         .as_ref()
                         .and_then(|user| user.avatar_url.as_deref())
                 });
-            let creator = playlist
-                .user
-                .as_ref()
-                .map(|user| user.username.clone())
-                .unwrap_or_default();
+            let creator = playlist.user.clone();
             list = list.child(
                 div()
                     .flex()
@@ -748,13 +744,20 @@ impl SoundCumulus {
                                     },
                                 )),
                             )
-                            .when(!creator.is_empty(), |row| {
+                            .when_some(creator, |row, creator| {
                                 row.child(
-                                    div()
-                                        .px_3()
-                                        .text_sm()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(creator),
+                                    left_button(
+                                        SharedString::from(format!(
+                                            "collection-creator-{}",
+                                            playlist.key()
+                                        )),
+                                        creator.username.clone(),
+                                    )
+                                    .text_sm()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| this.open_artist(creator.clone(), cx),
+                                    )),
                                 )
                             }),
                     )
@@ -1126,10 +1129,12 @@ impl SoundCumulus {
             )
             .when(!detail && self.playing, |wave| {
                 wave.when_some(
-                    self.comment_timeline
-                        .active()
-                        .and_then(|index| self.comments.get(index)),
-                    |wave, comment| {
+                    self.comment_timeline.active().and_then(|(index, closing)| {
+                        self.comments
+                            .get(index)
+                            .map(|comment| (index, closing, comment))
+                    }),
+                    |wave, (index, closing, comment)| {
                         let fraction = self
                             .selected
                             .as_ref()
@@ -1138,28 +1143,45 @@ impl SoundCumulus {
                             .map(|duration| comment.timestamp.unwrap_or(0) as f32 / duration as f32)
                             .unwrap_or(0.)
                             .clamp(0., 0.72);
+                        let surface = div()
+                            .relative()
+                            .w_56()
+                            .p_3()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().popover.opacity(1.))
+                            .text_sm()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().font_semibold().child(comment.user.username.clone()))
+                            .child(
+                                div()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(comment.body.clone()),
+                            )
+                            .with_animation(
+                                SharedString::from(format!(
+                                    "comment-{index}-{}",
+                                    if closing { "out" } else { "in" }
+                                )),
+                                Animation::new(std::time::Duration::from_millis(180)),
+                                move |surface, delta| {
+                                    let visibility = if closing { 1. - delta } else { delta };
+                                    surface.opacity(visibility).top(px(6. * (1. - visibility)))
+                                },
+                            );
                         wave.child(
-                            div()
-                                .absolute()
-                                .bottom(relative(1.))
-                                .left(relative(fraction))
-                                .mb_2()
-                                .w_56()
-                                .p_3()
-                                .rounded_md()
-                                .border_1()
-                                .border_color(cx.theme().border)
-                                .bg(cx.theme().popover)
-                                .text_sm()
-                                .flex()
-                                .flex_col()
-                                .gap_1()
-                                .child(div().font_semibold().child(comment.user.username.clone()))
-                                .child(
-                                    div()
-                                        .text_color(cx.theme().muted_foreground)
-                                        .child(comment.body.clone()),
-                                ),
+                            deferred(
+                                div()
+                                    .absolute()
+                                    .bottom(relative(1.))
+                                    .left(relative(fraction))
+                                    .mb_2()
+                                    .child(surface),
+                            )
+                            .with_priority(1),
                         )
                     },
                 )
@@ -1320,6 +1342,7 @@ impl SoundCumulus {
                                     SharedString::from(format!("artist-{}", track.key())),
                                     track.user.username.clone(),
                                 )
+                                .text_color(cx.theme().muted_foreground)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| this.open_artist(artist.clone(), cx),
                                 )),
@@ -1529,45 +1552,56 @@ impl SoundCumulus {
             .flex()
             .items_center()
             .gap_4()
-            .child(account)
+            .child(
+                div()
+                    .w_56()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        Button::new("go-back")
+                            .ghost()
+                            .icon(IconName::ChevronLeft)
+                            .tooltip("Back")
+                            .accessibility_label("Back")
+                            .disabled(self.back_stack.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.history_step(true, window, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new("go-forward")
+                            .ghost()
+                            .icon(IconName::ChevronRight)
+                            .tooltip("Forward")
+                            .accessibility_label("Forward")
+                            .disabled(self.forward_stack.is_empty())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.history_step(false, window, cx)
+                            })),
+                    ),
+            )
             .child(
                 div().flex_1().min_w_0().flex().justify_center().child(
                     div()
+                        .id("global-search")
                         .w_96()
                         .max_w_full()
+                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                            if this
+                                .search_input
+                                .read(cx)
+                                .focus_handle(cx)
+                                .is_focused(window)
+                            {
+                                window.blur(cx);
+                            }
+                        }))
                         .child(Input::new(&self.search_input)),
                 ),
             )
-            .child(
-                Button::new("search-submit")
-                    .ghost()
-                    .icon(IconName::Search)
-                    .tooltip("Search")
-                    .accessibility_label("Search")
-                    .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
-            )
-            .child(
-                Button::new("go-back")
-                    .ghost()
-                    .icon(IconName::ChevronLeft)
-                    .tooltip("Back")
-                    .accessibility_label("Back")
-                    .disabled(self.back_stack.is_empty())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.history_step(true, window, cx)),
-                    ),
-            )
-            .child(
-                Button::new("go-forward")
-                    .ghost()
-                    .icon(IconName::ChevronRight)
-                    .tooltip("Forward")
-                    .accessibility_label("Forward")
-                    .disabled(self.forward_stack.is_empty())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.history_step(false, window, cx)),
-                    ),
-            )
+            .child(account)
     }
     fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut content = div()
@@ -1888,6 +1922,7 @@ impl SoundCumulus {
                                     .child(div().text_3xl().font_bold().child(track.title.clone()))
                                     .child(
                                         left_button("track-artist", track.user.username.clone())
+                                            .text_color(cx.theme().muted_foreground)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 this.open_artist(artist.clone(), cx)
                                             })),
