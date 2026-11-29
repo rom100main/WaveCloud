@@ -18,6 +18,8 @@ pub struct User {
     pub urn: String,
     pub username: String,
     #[serde(default)]
+    pub avatar_url: Option<String>,
+    #[serde(default)]
     pub followers_count: Option<u64>,
     #[serde(default)]
     pub followings_count: Option<u64>,
@@ -64,6 +66,12 @@ pub struct Playlist {
     #[serde(default)]
     pub urn: String,
     pub title: String,
+    #[serde(default)]
+    pub artwork_url: Option<String>,
+    #[serde(default)]
+    pub calculated_artwork_url: Option<String>,
+    #[serde(default)]
+    pub user: Option<User>,
     #[serde(default)]
     pub is_album: bool,
     #[serde(default)]

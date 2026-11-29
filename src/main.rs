@@ -1,4 +1,5 @@
 mod api;
+mod comment_timeline;
 #[cfg(target_os = "macos")]
 mod login;
 #[cfg(target_os = "macos")]
@@ -7,9 +8,30 @@ mod ui;
 
 use gpui_kit::*;
 
+gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound]);
+
+struct AppAssets;
+
+impl AssetSource for AppAssets {
+    fn load(&self, path: &str) -> Result<Option<std::borrow::Cow<'static, [u8]>>> {
+        if let Some(bytes) = ExtraIcons.load(path)? {
+            return Ok(Some(bytes));
+        }
+        gpui_kit::assets::Assets.load(path)
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let mut paths = gpui_kit::assets::Assets.list(path)?;
+        paths.extend(ExtraIcons.list(path)?);
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+}
+
 fn main() {
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AppAssets)
         .with_http_client(std::sync::Arc::new(reqwest_client::ReqwestClient::new()))
         .run(|cx| {
             gpui_kit::init(cx);
