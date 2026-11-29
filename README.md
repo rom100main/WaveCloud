@@ -1,23 +1,21 @@
 # SoundCumulus
 
-An early Rust and GPUI Kit desktop client for SoundCloud.
+A dark desktop SoundCloud client built with Rust and GPUI Kit.
 
 ## Run
 
-Install the Rust toolchain in `rust-toolchain.toml`, then run `cargo run`.
-SoundCloud API requests require an OAuth access token from a registered SoundCloud
-application. Paste an authorization-code access token into the masked field on the
-Home page. Tokens are held in memory for this session and are not refreshed or
-saved. See [SoundCloud's API guide](https://developers.soundcloud.com/docs/api/guide)
-for registration and token details.
+Install the Rust toolchain in `rust-toolchain.toml`, then run `cargo run` on macOS.
+Sign in in the embedded SoundCloud window. SoundCumulus uses the resulting web
+session to load your library and play tracks; you do not need to obtain an API
+token. WebKit maintains its normal website data for this app, so a session can be
+restored on subsequent launches.
 
-The current prototype can browse account playlists, favorites, feed, recent history,
-track search, artist tracks, and track comments. Data comes from the public API;
-requests require network access and an unexpired token. The initial page of tracks
-and comments is shown, while account playlists are paginated.
+Browse your feed, search tracks, artists and playlists, open library collections,
+select a track to play it and see its comments, and use the queue and seek control
+at the bottom. Artist pages include tracks, popular tracks, albums, playlists and
+reposts. Some lists currently show only the first page of results.
 
-This is not yet a complete music player. Audio playback, a waveform and queue,
-browser-based OAuth sign-in and token refresh, album/station/following views, and
-several artist tabs still need implementation. The interface identifies unavailable
-sections rather than showing invented tracks or statistics. Live SoundCloud access
-has not been verified without an account token.
+SoundCumulus uses SoundCloud's web endpoints in the manner of Nuage. These are not
+its documented public API and can change without notice. Sign-in and audio playback
+currently require macOS (WebKit and AVFoundation). Unavailable, restricted or
+region-blocked tracks can fail to play.

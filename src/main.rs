@@ -1,4 +1,8 @@
 mod api;
+#[cfg(target_os = "macos")]
+mod login;
+#[cfg(target_os = "macos")]
+mod player;
 mod ui;
 
 use gpui_kit::*;
@@ -6,8 +10,10 @@ use gpui_kit::*;
 fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
+        .with_http_client(std::sync::Arc::new(reqwest_client::ReqwestClient::new()))
         .run(|cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // SoundCloud's orange is the product accent; the rest uses semantic theme roles.
             let theme = gpui_kit::component::Theme::global_mut(cx);
             theme.primary = rgb(0xff5500).into();
@@ -34,7 +40,13 @@ fn main() {
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SoundCumulus");
-                cx.new(|cx| ui::SoundCumulus::new(window, cx))
+                let view = cx.new(|cx| ui::SoundCumulus::new(window, cx));
+                view.update(cx, |view, cx| {
+                    view.start_clock(window, cx);
+                    #[cfg(target_os = "macos")]
+                    view.start_login(window, cx);
+                });
+                view
             })
             .expect("Could not open SoundCumulus");
             cx.activate(true);
