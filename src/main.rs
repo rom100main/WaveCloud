@@ -2,13 +2,14 @@ mod api;
 mod comment_timeline;
 #[cfg(target_os = "macos")]
 mod login;
+mod play_order;
 #[cfg(target_os = "macos")]
 mod player;
 mod ui;
 
 use gpui_kit::*;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound]);
+gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound, Shuffle, Repeat, Repeat1]);
 
 struct AppAssets;
 

@@ -2,6 +2,7 @@ use crate::api::{self, Comment, Playlist, Track, User};
 use crate::comment_timeline::CommentTimeline;
 #[cfg(target_os = "macos")]
 use crate::login::LoginView;
+use crate::play_order::{PlayOrder, RepeatMode};
 #[cfg(target_os = "macos")]
 use crate::player::Player;
 use futures::StreamExt;
@@ -299,6 +300,7 @@ pub struct SoundCumulus {
     queue_favorites_generation: Option<u64>,
     session_history: Vec<Track>,
     queue_index: usize,
+    play_order: PlayOrder,
     waveform: Vec<u32>,
     playing: bool,
     position: f64,
@@ -431,6 +433,7 @@ impl SoundCumulus {
             queue_favorites_generation: None,
             session_history: Vec::new(),
             queue_index: 0,
+            play_order: PlayOrder::default(),
             waveform: Vec::new(),
             playing: false,
             position: 0.,
@@ -730,6 +733,7 @@ impl SoundCumulus {
         self.playlists.clear();
         self.tracks.clear();
         self.queue.clear();
+        self.play_order.reset(0, 0);
         self.queue_collection = None;
         self.pending_collection = None;
         self.collection_generation += 1;
@@ -960,6 +964,7 @@ impl SoundCumulus {
                         this.queue_favorites_generation = None;
                         this.queue = playlist.tracks;
                         this.queue_index = 0;
+                        this.play_order.reset(this.queue.len(), this.queue_index);
                         this.play_track(this.queue[0].clone(), cx);
                     }
                     Ok(_) => this.status = Some("This playlist has no playable tracks.".into()),
@@ -1321,6 +1326,7 @@ impl SoundCumulus {
         if self.queue.is_empty() {
             self.queue.push(track.clone());
         }
+        self.play_order.reset(self.queue.len(), self.queue_index);
         self.play_track(track, cx);
     }
     fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -1470,17 +1476,23 @@ impl SoundCumulus {
             }
         }
     }
-    fn shift_queue(&mut self, forward: bool, cx: &mut Context<Self>) {
+    fn shift_queue(&mut self, forward: bool, automatic: bool, cx: &mut Context<Self>) -> bool {
         let index = if forward {
-            self.queue_index.saturating_add(1)
+            self.play_order
+                .next(self.queue.len(), self.queue_index, automatic)
         } else {
-            self.queue_index.saturating_sub(1)
+            self.play_order.previous(self.queue.len(), self.queue_index)
         };
-        if let Some(track) = self.queue.get(index).cloned() {
+        if let Some((index, track)) =
+            index.and_then(|index| self.queue.get(index).cloned().map(|track| (index, track)))
+        {
             self.collection_generation += 1;
             self.pending_collection = None;
             self.queue_index = index;
             self.play_track(track, cx);
+            true
+        } else {
+            false
         }
     }
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
@@ -1573,12 +1585,9 @@ impl SoundCumulus {
                             this.selected.as_ref().and_then(|track| track.duration)
                             && this.position > 1.
                             && this.position >= duration as f64 / 1000. - 0.25
+                            && !this.shift_queue(true, true, cx)
                         {
-                            if this.queue_index + 1 < this.queue.len() {
-                                this.shift_queue(true, cx);
-                            } else {
-                                this.playing = false;
-                            }
+                            this.playing = false;
                         }
                         cx.notify();
                     }
@@ -2066,6 +2075,7 @@ impl SoundCumulus {
                                     this.collection_generation += 1;
                                     this.pending_collection = None;
                                     this.queue_index = index;
+                                    this.play_order.reset(this.queue.len(), index);
                                     this.play_track(track.clone(), cx);
                                 },
                             )),
@@ -2101,7 +2111,9 @@ impl SoundCumulus {
                 Button::new("previous")
                     .ghost()
                     .label("⏮")
-                    .on_click(cx.listener(|this, _, _, cx| this.shift_queue(false, cx))),
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.shift_queue(false, false, cx);
+                    })),
             )
             .child(
                 Button::new("play-pause")
@@ -2115,12 +2127,11 @@ impl SoundCumulus {
                     })
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_playback(cx))),
             )
-            .child(
-                Button::new("next")
-                    .ghost()
-                    .label("⏭")
-                    .on_click(cx.listener(|this, _, _, cx| this.shift_queue(true, cx))),
-            )
+            .child(Button::new("next").ghost().label("⏭").on_click(cx.listener(
+                |this, _, _, cx| {
+                    this.shift_queue(true, false, cx);
+                },
+            )))
             .child(
                 div().w_48().min_w_0().flex().flex_col().child(title).child(
                     div()
@@ -2153,43 +2164,111 @@ impl SoundCumulus {
             )
             .child(
                 div()
-                    .w_32()
+                    .w_40()
+                    .flex_shrink_0()
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_col()
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("Vol"),
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child("Vol"),
+                            )
+                            .child(div().flex_1().child(
+                                Slider::new(&self.volume_slider).accessibility_label("Volume"),
+                            )),
                     )
                     .child(
                         div()
-                            .flex_1()
-                            .child(Slider::new(&self.volume_slider).accessibility_label("Volume")),
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                Button::new("shuffle")
+                                    .ghost()
+                                    .accessibility_label(if self.play_order.shuffle {
+                                        "Shuffle on"
+                                    } else {
+                                        "Shuffle off"
+                                    })
+                                    .tooltip(if self.play_order.shuffle {
+                                        "Shuffle on"
+                                    } else {
+                                        "Shuffle off"
+                                    })
+                                    .child(
+                                        div()
+                                            .text_color(if self.play_order.shuffle {
+                                                cx.theme().primary
+                                            } else {
+                                                cx.theme().foreground
+                                            })
+                                            .child(IconName::Shuffle),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_order
+                                            .toggle_shuffle(this.queue.len(), this.queue_index);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child({
+                                let label = match self.play_order.repeat {
+                                    RepeatMode::Off => "Repeat off",
+                                    RepeatMode::Queue => "Repeat queue",
+                                    RepeatMode::One => "Repeat one",
+                                };
+                                Button::new("repeat")
+                                    .ghost()
+                                    .accessibility_label(label)
+                                    .tooltip(label)
+                                    .child(
+                                        div()
+                                            .text_color(
+                                                if self.play_order.repeat == RepeatMode::Off {
+                                                    cx.theme().foreground
+                                                } else {
+                                                    cx.theme().primary
+                                                },
+                                            )
+                                            .child(if self.play_order.repeat == RepeatMode::One {
+                                                IconName::Repeat1
+                                            } else {
+                                                IconName::Repeat
+                                            }),
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_order.repeat = this.play_order.repeat.next();
+                                        cx.notify();
+                                    }))
+                            })
+                            .child(
+                                Button::new("expand-player")
+                                    .ghost()
+                                    .label("Details")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(track) = this.selected.clone() {
+                                            if this.page != Page::Track
+                                                || this.viewed_track.as_ref().is_none_or(|viewed| {
+                                                    viewed.key() != track.key()
+                                                })
+                                            {
+                                                this.remember(cx);
+                                                this.viewed_favorites_generation =
+                                                    this.queue_favorites_generation;
+                                                this.set_viewed_track(track, cx);
+                                            }
+                                            this.page = Page::Track;
+                                            this.content_scroll.scroll_to(ListOffset::default());
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
                     ),
-            )
-            .child(
-                Button::new("expand-player")
-                    .ghost()
-                    .label("Details")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(track) = this.selected.clone() {
-                            if this.page != Page::Track
-                                || this
-                                    .viewed_track
-                                    .as_ref()
-                                    .is_none_or(|viewed| viewed.key() != track.key())
-                            {
-                                this.remember(cx);
-                                this.viewed_favorites_generation = this.queue_favorites_generation;
-                                this.set_viewed_track(track, cx);
-                            }
-                            this.page = Page::Track;
-                            this.content_scroll.scroll_to(ListOffset::default());
-                            cx.notify();
-                        }
-                    })),
             )
     }
     fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
