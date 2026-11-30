@@ -1298,7 +1298,7 @@ impl SoundCumulus {
             Button::new(SharedString::from(format!("{key}-author")))
                 .ghost()
                 .h_6()
-                .px_0()
+                .px_1()
                 .min_w_0()
                 .accessibility_label(format!("Open {}", author.username))
                 .child(
@@ -1319,7 +1319,7 @@ impl SoundCumulus {
                     Button::new(SharedString::from(format!("{key}-time")))
                         .ghost()
                         .h_6()
-                        .px_0()
+                        .px_1()
                         .flex_shrink_0()
                         .accessibility_label(format!("Seek to {}", time(Some(timestamp))))
                         .child(
@@ -1339,8 +1339,8 @@ impl SoundCumulus {
             .child(
                 Button::new(SharedString::from(format!("{key}-avatar")))
                     .ghost()
-                    .p_0()
-                    .size_10()
+                    .p_1()
+                    .size_12()
                     .flex_shrink_0()
                     .accessibility_label(format!("Open {}", avatar_author.username))
                     .child(avatar)
@@ -1355,7 +1355,7 @@ impl SoundCumulus {
                     .flex()
                     .flex_col()
                     .child(header)
-                    .child(div().child(comment.body.clone())),
+                    .child(div().pl_1().child(comment.body.clone())),
             )
     }
     fn waveform(
