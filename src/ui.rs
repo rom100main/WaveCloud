@@ -2020,7 +2020,7 @@ impl SoundCumulus {
             && let Some(index) = self.content_cursor
             && index + 1 < self.content_scroll.item_count()
         {
-            self.content_scroll.splice(index + 1..index + 2, 1);
+            self.content_scroll.remeasure_items(index + 1..index + 2);
         }
     }
 
