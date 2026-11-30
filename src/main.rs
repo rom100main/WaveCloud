@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(target_os = "windows", not(debug_assertions)),
+    windows_subsystem = "windows"
+)]
+
 mod api;
 mod comment_timeline;
 #[cfg(target_os = "macos")]
@@ -54,6 +59,8 @@ fn main() {
             theme.tokens.button_primary_active = active.into();
             gpui_kit::component::Theme::sync_base(cx);
             let options = WindowOptions {
+                #[cfg(target_os = "linux")]
+                app_id: Some("soundcumulus".into()),
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1440.), px(900.)),

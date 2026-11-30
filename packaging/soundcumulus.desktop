@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=SoundCumulus
+Comment=A desktop SoundCloud client
+Exec=soundcumulus
+Icon=soundcumulus
+StartupWMClass=soundcumulus
+Terminal=false
+Categories=AudioVideo;Audio;Player;

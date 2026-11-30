@@ -7,6 +7,7 @@ name = "SoundCumulus"
 version = "0.1.0"
 dependencies = [
  "block2 0.6.2",
+ "embed-resource",
  "futures",
  "gpui-kit",
  "gpui-pre-reqwest-client",
