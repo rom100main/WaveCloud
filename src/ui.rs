@@ -123,6 +123,19 @@ fn left_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Butt
         )
 }
 
+fn keyboard_left_button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    focused: bool,
+    cx: &App,
+) -> Button {
+    left_button(id, label)
+        .selected(focused)
+        .when(focused, |button| {
+            button.border_1().border_color(cx.theme().ring)
+        })
+}
+
 fn muted_left_button(id: impl Into<ElementId>, label: impl Into<SharedString>, cx: &App) -> Button {
     let label = label.into();
     Button::new(id)
@@ -335,6 +348,7 @@ struct NavigationSnapshot {
 pub struct SoundCumulus {
     keyboard_focus: FocusHandle,
     keyboard_region: KeyboardRegion,
+    keyboard_selection_visible: bool,
     content_cursor: Option<usize>,
     sidebar_cursor: Option<usize>,
     queue_cursor: Option<usize>,
@@ -422,6 +436,7 @@ impl SoundCumulus {
                     this.keyboard_focus.focus(window, cx);
                 }
                 InputEvent::Focus => {
+                    this.hide_keyboard_selection();
                     this.keyboard_region = KeyboardRegion::Content;
                     if this.page != Page::Search {
                         this.remember(cx);
@@ -492,6 +507,7 @@ impl SoundCumulus {
         Self {
             keyboard_focus,
             keyboard_region: KeyboardRegion::Content,
+            keyboard_selection_visible: false,
             content_cursor: None,
             sidebar_cursor: None,
             queue_cursor: None,
@@ -1209,7 +1225,12 @@ impl SoundCumulus {
         }
         cx.notify();
     }
-    fn playlist_buttons(&self, items: &[Playlist], cx: &mut Context<Self>) -> AnyElement {
+    fn playlist_buttons(
+        &self,
+        items: &[Playlist],
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut list = div().flex().flex_col().gap_2();
         if items.is_empty() {
             list = list.child(div().py_4().text_color(cx.theme().muted_foreground).child(
@@ -1276,9 +1297,11 @@ impl SoundCumulus {
                             .flex()
                             .flex_col()
                             .child(
-                                left_button(
+                                keyboard_left_button(
                                     SharedString::from(format!("collection-{}", playlist.key())),
                                     playlist.title.clone(),
+                                    focused,
+                                    cx,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -1317,6 +1340,7 @@ impl SoundCumulus {
         &self,
         users: &[User],
         namespace: &'static str,
+        focused: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut list = div().flex().flex_col().gap_1();
@@ -1353,9 +1377,11 @@ impl SoundCumulus {
                     )
                     .child(
                         div().flex_1().min_w_0().child(
-                            left_button(
+                            keyboard_left_button(
                                 SharedString::from(format!("{namespace}-{}", user.key())),
                                 user.username.clone(),
+                                focused,
+                                cx,
                             )
                             .on_click(cx.listener(
                                 move |this, _, _, cx| this.open_artist(title_user.clone(), cx),
@@ -1988,7 +2014,24 @@ impl SoundCumulus {
                 )
             })
     }
+    fn invalidate_content_selection(&self) {
+        if self.keyboard_selection_visible
+            && self.keyboard_region == KeyboardRegion::Content
+            && let Some(index) = self.content_cursor
+            && index + 1 < self.content_scroll.item_count()
+        {
+            self.content_scroll.splice(index + 1..index + 2, 1);
+        }
+    }
+
+    fn hide_keyboard_selection(&mut self) {
+        self.invalidate_content_selection();
+        self.keyboard_selection_visible = false;
+    }
+
     fn move_keyboard_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_content_selection();
+        self.keyboard_selection_visible = true;
         match self.keyboard_region {
             KeyboardRegion::Content if self.page != Page::Track => {
                 self.content_cursor =
@@ -2014,6 +2057,7 @@ impl SoundCumulus {
             }
             KeyboardRegion::Content => {}
         }
+        self.invalidate_content_selection();
         self.keyboard_focus.focus(window, cx);
         cx.notify();
     }
@@ -2065,6 +2109,11 @@ impl SoundCumulus {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.keyboard_selection_visible
+            && !(self.keyboard_region == KeyboardRegion::Content && self.page == Page::Track)
+        {
+            return;
+        }
         match self.keyboard_region {
             KeyboardRegion::Sidebar => {
                 let Some(index) = self.sidebar_cursor else {
@@ -2270,9 +2319,15 @@ impl SoundCumulus {
     ) -> Button {
         let selected = self.page == page;
         left_button(label, label)
-            .selected(selected)
+            .selected(
+                selected
+                    || (self.keyboard_selection_visible
+                        && self.keyboard_region == KeyboardRegion::Sidebar
+                        && self.sidebar_cursor == Some(index)),
+            )
             .when(
-                self.keyboard_region == KeyboardRegion::Sidebar
+                self.keyboard_selection_visible
+                    && self.keyboard_region == KeyboardRegion::Sidebar
                     && self.sidebar_cursor == Some(index),
                 |button| button.border_1().border_color(cx.theme().ring),
             )
@@ -2331,11 +2386,13 @@ impl SoundCumulus {
                                         playlist.title.clone(),
                                     )
                                     .selected(
-                                        this.keyboard_region == KeyboardRegion::Sidebar
+                                        this.keyboard_selection_visible
+                                            && this.keyboard_region == KeyboardRegion::Sidebar
                                             && this.sidebar_cursor == Some(ix + 4),
                                     )
                                     .when(
-                                        this.keyboard_region == KeyboardRegion::Sidebar
+                                        this.keyboard_selection_visible
+                                            && this.keyboard_region == KeyboardRegion::Sidebar
                                             && this.sidebar_cursor == Some(ix + 4),
                                         |button| button.border_1().border_color(cx.theme().ring),
                                     )
@@ -2357,7 +2414,12 @@ impl SoundCumulus {
         }
         side
     }
-    fn track_list(&self, tracks: &[Track], cx: &mut Context<Self>) -> impl IntoElement {
+    fn track_list(
+        &self,
+        tracks: &[Track],
+        focused: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_1();
         if tracks.is_empty() {
             return list.child(
@@ -2410,9 +2472,11 @@ impl SoundCumulus {
                             .flex()
                             .flex_col()
                             .child(
-                                left_button(
+                                keyboard_left_button(
                                     SharedString::from(format!("track-{}", track.key())),
                                     track.title.clone(),
+                                    focused,
+                                    cx,
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
@@ -2456,7 +2520,8 @@ impl SoundCumulus {
                 range
                     .map(|index| {
                         let track = this.queue[index].clone();
-                        let focused = this.keyboard_region == KeyboardRegion::Queue
+                        let focused = this.keyboard_selection_visible
+                            && this.keyboard_region == KeyboardRegion::Queue
                             && this.queue_cursor == Some(index);
                         div().pb_1().child(
                             left_button(
@@ -2792,9 +2857,12 @@ impl SoundCumulus {
         let Some(row) = self.content_rows.get(index - 1).copied() else {
             return div().into_any_element();
         };
+        let focused = self.keyboard_selection_visible
+            && self.keyboard_region == KeyboardRegion::Content
+            && self.content_cursor == Some(index - 1);
         let item = match row {
             ContentRow::Track(ix) => self
-                .track_list(&self.tracks[ix..=ix], cx)
+                .track_list(&self.tracks[ix..=ix], focused, cx)
                 .into_any_element(),
             ContentRow::Playlist(source, ix) => {
                 let playlist = match source {
@@ -2802,7 +2870,7 @@ impl SoundCumulus {
                     PlaylistSource::Search => &self.search_playlists[ix],
                     PlaylistSource::Artist => &self.artist_playlists[ix],
                 };
-                self.playlist_buttons(std::slice::from_ref(playlist), cx)
+                self.playlist_buttons(std::slice::from_ref(playlist), focused, cx)
             }
             ContentRow::Artist(following, ix) => {
                 let (user, namespace) = if following {
@@ -2810,7 +2878,7 @@ impl SoundCumulus {
                 } else {
                     (&self.search_users[ix], "search-artist")
                 };
-                self.artist_list(std::slice::from_ref(user), namespace, cx)
+                self.artist_list(std::slice::from_ref(user), namespace, focused, cx)
             }
             ContentRow::Comment(ix) => div()
                 .py_3()
@@ -2819,16 +2887,7 @@ impl SoundCumulus {
                 .child(self.comment_row(&self.viewed_comments[ix], ix, "detail", cx))
                 .into_any_element(),
         };
-        div()
-            .w_full()
-            .px_8()
-            .when(
-                self.keyboard_region == KeyboardRegion::Content
-                    && self.content_cursor == Some(index - 1),
-                |row| row.bg(cx.theme().muted),
-            )
-            .child(item)
-            .into_any_element()
+        div().w_full().px_8().child(item).into_any_element()
     }
 
     fn content_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3160,6 +3219,7 @@ impl SoundCumulus {
 impl Render for SoundCumulus {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .id("keyboard-root")
             .size_full()
             .key_context(if self.keyboard_focus.is_focused(window) {
                 "SoundCumulus ListNavigation"
@@ -3167,6 +3227,15 @@ impl Render for SoundCumulus {
                 "SoundCumulus"
             })
             .track_focus(&self.keyboard_focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.keyboard_selection_visible {
+                        this.hide_keyboard_selection();
+                        cx.notify();
+                    }
+                }),
+            )
             .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| this.toggle_playback(cx)))
             .on_action(cx.listener(|this, _: &MoveSelectionUp, window, cx| {
                 this.move_keyboard_selection(false, window, cx)
@@ -3211,7 +3280,9 @@ impl Render for SoundCumulus {
                 this.keyboard_focus.focus(window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
+                this.hide_keyboard_selection();
                 this.keyboard_region = KeyboardRegion::Sidebar;
+                this.keyboard_selection_visible = true;
                 this.sidebar_cursor = Some(
                     this.sidebar_cursor
                         .unwrap_or(0)
@@ -3221,7 +3292,9 @@ impl Render for SoundCumulus {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusContent, window, cx| {
+                this.hide_keyboard_selection();
                 this.keyboard_region = KeyboardRegion::Content;
+                this.keyboard_selection_visible = true;
                 if this.page != Page::Track && !this.content_rows.is_empty() {
                     let index = this
                         .content_cursor
@@ -3230,11 +3303,14 @@ impl Render for SoundCumulus {
                     this.content_cursor = Some(index);
                     this.content_scroll.scroll_to_reveal_item(index + 1);
                 }
+                this.invalidate_content_selection();
                 this.keyboard_focus.focus(window, cx);
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusQueue, window, cx| {
+                this.hide_keyboard_selection();
                 this.keyboard_region = KeyboardRegion::Queue;
+                this.keyboard_selection_visible = true;
                 this.queue_cursor = (!this.queue.is_empty())
                     .then_some(this.queue_index.min(this.queue.len().saturating_sub(1)));
                 if let Some(index) = this.queue_cursor {
@@ -3261,6 +3337,7 @@ impl Render for SoundCumulus {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.hide_keyboard_selection();
                                     this.keyboard_region = KeyboardRegion::Sidebar;
                                     cx.notify();
                                 }),
@@ -3276,6 +3353,7 @@ impl Render for SoundCumulus {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.hide_keyboard_selection();
                                     this.keyboard_region = KeyboardRegion::Content;
                                     cx.notify();
                                 }),
@@ -3288,6 +3366,7 @@ impl Render for SoundCumulus {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    this.hide_keyboard_selection();
                                     this.keyboard_region = KeyboardRegion::Queue;
                                     cx.notify();
                                 }),
