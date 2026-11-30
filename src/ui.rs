@@ -2135,7 +2135,7 @@ impl SoundCumulus {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .child(self.waveform(32., false, window, cx))
+                    .child(self.waveform(48., false, window, cx))
                     .child(
                         div()
                             .flex()
