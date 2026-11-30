@@ -10,7 +10,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::slider::{Slider as WaveSlider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::base::{Disableable, Selectable, StyledExt};
 use gpui_kit::component::{
-    ActiveTheme,
+    ActiveTheme, TitleBar,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     slider::{Slider, SliderEvent, SliderState},
@@ -2734,8 +2734,15 @@ impl SoundCumulus {
                     ),
             )
     }
-    fn top_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut account = div().w_56().flex_shrink_0().flex().items_center().gap_2();
+    fn top_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut account = div()
+            .id("account-controls")
+            .occlude()
+            .w_56()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_2();
         if let Some(user) = &self.user {
             let avatar = match user.avatar_url.as_ref() {
                 Some(url) => img(SharedString::from(url.clone()))
@@ -2780,64 +2787,79 @@ impl SoundCumulus {
                     .child("Not signed in"),
             );
         }
-        div()
+        let traffic_light_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
+            px(80.)
+        } else {
+            px(0.)
+        };
+        TitleBar::new()
             .h_12()
-            .px_4()
-            .border_b_1()
+            .pl_0()
+            .bg(cx.theme().background)
             .border_color(cx.theme().border)
-            .flex()
-            .items_center()
-            .gap_4()
             .child(
                 div()
-                    .w_56()
-                    .flex_shrink_0()
+                    .h_full()
+                    .flex_1()
+                    .min_w_0()
+                    .px_4()
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap_4()
                     .child(
-                        Button::new("go-back")
-                            .ghost()
-                            .icon(IconName::ChevronLeft)
-                            .tooltip("Back")
-                            .accessibility_label("Back")
-                            .disabled(self.back_stack.is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.history_step(true, window, cx)
-                            })),
+                        div().w_56().pl(traffic_light_inset).flex_shrink_0().child(
+                            div()
+                                .id("history-controls")
+                                .occlude()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    Button::new("go-back")
+                                        .ghost()
+                                        .icon(IconName::ChevronLeft)
+                                        .tooltip("Back")
+                                        .accessibility_label("Back")
+                                        .disabled(self.back_stack.is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.history_step(true, window, cx)
+                                        })),
+                                )
+                                .child(
+                                    Button::new("go-forward")
+                                        .ghost()
+                                        .icon(IconName::ChevronRight)
+                                        .tooltip("Forward")
+                                        .accessibility_label("Forward")
+                                        .disabled(self.forward_stack.is_empty())
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.history_step(false, window, cx)
+                                        })),
+                                ),
+                        ),
                     )
                     .child(
-                        Button::new("go-forward")
-                            .ghost()
-                            .icon(IconName::ChevronRight)
-                            .tooltip("Forward")
-                            .accessibility_label("Forward")
-                            .disabled(self.forward_stack.is_empty())
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.history_step(false, window, cx)
-                            })),
-                    ),
+                        div().flex_1().min_w_0().flex().justify_center().child(
+                            div()
+                                .id("global-search")
+                                .occlude()
+                                .w_96()
+                                .max_w_full()
+                                .on_mouse_down_out(cx.listener(|this, _, window, cx| {
+                                    if this
+                                        .search_input
+                                        .read(cx)
+                                        .focus_handle(cx)
+                                        .is_focused(window)
+                                    {
+                                        this.keyboard_focus.focus(window, cx);
+                                    }
+                                }))
+                                .child(Input::new(&self.search_input)),
+                        ),
+                    )
+                    .child(account),
             )
-            .child(
-                div().flex_1().min_w_0().flex().justify_center().child(
-                    div()
-                        .id("global-search")
-                        .w_96()
-                        .max_w_full()
-                        .on_mouse_down_out(cx.listener(|this, _, window, cx| {
-                            if this
-                                .search_input
-                                .read(cx)
-                                .focus_handle(cx)
-                                .is_focused(window)
-                            {
-                                this.keyboard_focus.focus(window, cx);
-                            }
-                        }))
-                        .child(Input::new(&self.search_input)),
-                ),
-            )
-            .child(account)
     }
     fn content(&self, cx: &mut Context<Self>) -> AnyElement {
         list(
@@ -3324,7 +3346,7 @@ impl Render for SoundCumulus {
             .flex_col()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
-            .child(self.top_bar(cx))
+            .child(self.top_bar(window, cx))
             .child(
                 div()
                     .flex()

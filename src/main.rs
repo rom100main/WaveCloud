@@ -60,7 +60,13 @@ fn main() {
                     cx,
                 ))),
                 window_min_size: Some(size(px(900.), px(600.))),
-                ..Default::default()
+                window_decorations: Some(WindowDecorations::Client),
+                titlebar: Some(TitlebarOptions {
+                    // Center the native macOS controls in the 48px toolbar.
+                    traffic_light_position: Some(point(px(9.), px(17.))),
+                    ..gpui_kit::component::TitleBar::title_bar_options()
+                }),
+                ..gpui_kit::component::TitleBar::window_options()
             };
             gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SoundCumulus");
