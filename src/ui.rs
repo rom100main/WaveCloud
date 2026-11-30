@@ -18,6 +18,83 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
 
+actions!(
+    sound_cumulus,
+    [
+        TogglePlayback,
+        MoveSelectionUp,
+        MoveSelectionDown,
+        ActivateSelection,
+        PlaySelection,
+        PreviousTrack,
+        NextTrack,
+        PreviousTab,
+        NextTab,
+        FocusSearch,
+        NavigateBack,
+        NavigateForward,
+        FocusSidebar,
+        FocusQueue
+    ]
+);
+
+pub fn init_shortcuts(cx: &mut App) {
+    let list = Some("SoundCumulus && !Input");
+    let app = Some("SoundCumulus");
+    let search = Some("SoundCumulus > Input");
+    cx.bind_keys([
+        KeyBinding::new("space", TogglePlayback, list),
+        KeyBinding::new("up", MoveSelectionUp, list),
+        KeyBinding::new("down", MoveSelectionDown, list),
+        KeyBinding::new(
+            "enter",
+            ActivateSelection,
+            Some("SoundCumulus && ListNavigation && !Input"),
+        ),
+        KeyBinding::new("cmd-enter", PlaySelection, list),
+        KeyBinding::new("ctrl-enter", PlaySelection, list),
+        KeyBinding::new("cmd-left", PreviousTrack, app),
+        KeyBinding::new("ctrl-left", PreviousTrack, app),
+        KeyBinding::new("cmd-right", NextTrack, app),
+        KeyBinding::new("ctrl-right", NextTrack, app),
+        KeyBinding::new("cmd-left", PreviousTrack, search),
+        KeyBinding::new("ctrl-left", PreviousTrack, search),
+        KeyBinding::new("cmd-right", NextTrack, search),
+        KeyBinding::new("ctrl-right", NextTrack, search),
+        KeyBinding::new("left", PreviousTab, list),
+        KeyBinding::new("right", NextTab, list),
+        KeyBinding::new("cmd-f", FocusSearch, app),
+        KeyBinding::new("ctrl-f", FocusSearch, app),
+        KeyBinding::new("alt-left", NavigateBack, app),
+        KeyBinding::new("alt-right", NavigateForward, app),
+        KeyBinding::new("alt-left", NavigateBack, search),
+        KeyBinding::new("alt-right", NavigateForward, search),
+        KeyBinding::new("cmd-1", FocusSidebar, app),
+        KeyBinding::new("ctrl-1", FocusSidebar, app),
+        KeyBinding::new("cmd-2", FocusQueue, app),
+        KeyBinding::new("ctrl-2", FocusQueue, app),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardRegion {
+    Content,
+    Sidebar,
+    Queue,
+}
+
+fn advance_selection(current: Option<usize>, len: usize, down: bool) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    Some(match current {
+        Some(index) if down => index.saturating_add(1).min(len - 1),
+        Some(index) => index.saturating_sub(1).min(len - 1),
+        None if down => 0,
+        None => len - 1,
+    })
+}
+
 fn count(value: Option<u64>) -> String {
     value
         .map(|number| number.to_string())
@@ -253,6 +330,13 @@ struct NavigationSnapshot {
 }
 
 pub struct SoundCumulus {
+    keyboard_focus: FocusHandle,
+    keyboard_region: KeyboardRegion,
+    content_cursor: Option<usize>,
+    sidebar_cursor: Option<usize>,
+    queue_cursor: Option<usize>,
+    sidebar_scroll: UniformListScrollHandle,
+    queue_scroll: UniformListScrollHandle,
     page: Page,
     back_stack: Vec<NavigationSnapshot>,
     forward_stack: Vec<NavigationSnapshot>,
@@ -320,28 +404,45 @@ pub struct SoundCumulus {
 
 impl SoundCumulus {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let keyboard_focus = cx.focus_handle();
+        keyboard_focus.focus(window, cx);
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search for artists, tracks and more")
         });
-        let search_subscription =
-            cx.subscribe_in(&search_input, window, |this, _, event, _, cx| match event {
-                InputEvent::PressEnter { .. } => this.search(cx),
-                InputEvent::Focus if this.page != Page::Search => {
-                    this.remember(cx);
-                    this.page = Page::Search;
-                    this.status = None;
-                    this.request_generation += 1;
-                    this.loading = false;
-                    this.content_scroll.scroll_to(ListOffset::default());
-                    let query = this.search_input.read(cx).value().trim().to_string();
-                    if !query.is_empty() {
-                        this.submitted_query = query;
-                        this.search(cx);
+        let search_subscription = cx.subscribe_in(
+            &search_input,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => {
+                    this.search(cx);
+                    this.keyboard_region = KeyboardRegion::Content;
+                    this.keyboard_focus.focus(window, cx);
+                }
+                InputEvent::Focus => {
+                    this.keyboard_region = KeyboardRegion::Content;
+                    if this.page != Page::Search {
+                        this.remember(cx);
+                        this.page = Page::Search;
+                        this.status = None;
+                        this.request_generation += 1;
+                        this.loading = false;
+                        this.content_scroll.scroll_to(ListOffset::default());
+                        let query = this.search_input.read(cx).value().trim().to_string();
+                        if !query.is_empty() {
+                            this.submitted_query = query;
+                            this.search(cx);
+                        } else {
+                            this.tracks.clear();
+                            this.search_users.clear();
+                            this.search_playlists.clear();
+                            this.title.clear();
+                        }
                     }
                     cx.notify();
                 }
                 _ => {}
-            });
+            },
+        );
         let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
         let detail_seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
         let detail_seek_subscription =
@@ -386,6 +487,13 @@ impl SoundCumulus {
         });
         let content_subscription = cx.observe_self(|this, _| this.sync_content_rows());
         Self {
+            keyboard_focus,
+            keyboard_region: KeyboardRegion::Content,
+            content_cursor: None,
+            sidebar_cursor: None,
+            queue_cursor: None,
+            sidebar_scroll: UniformListScrollHandle::new(),
+            queue_scroll: UniformListScrollHandle::new(),
             seek_slider,
             detail_seek_slider,
             _detail_seek_subscription: detail_seek_subscription,
@@ -475,6 +583,15 @@ impl SoundCumulus {
         };
         if self.content_revision.as_ref() == Some(&revision) {
             return;
+        }
+        if self.content_revision.as_ref().is_some_and(|previous| {
+            previous.page != revision.page
+                || previous.library_tab != revision.library_tab
+                || previous.search_tab != revision.search_tab
+                || previous.artist_tab != revision.artist_tab
+                || previous.request_generation != revision.request_generation
+        }) {
+            self.content_cursor = None;
         }
         let mut rows = Vec::new();
         match &self.page {
@@ -1868,36 +1985,297 @@ impl SoundCumulus {
                 )
             })
     }
-    fn nav_button(&self, label: &'static str, page: Page, cx: &mut Context<Self>) -> Button {
+    fn move_keyboard_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        match self.keyboard_region {
+            KeyboardRegion::Content if self.page != Page::Track => {
+                self.content_cursor =
+                    advance_selection(self.content_cursor, self.content_rows.len(), down);
+                if let Some(index) = self.content_cursor {
+                    self.content_scroll.scroll_to_reveal_item(index + 1);
+                }
+            }
+            KeyboardRegion::Sidebar => {
+                self.sidebar_cursor =
+                    advance_selection(self.sidebar_cursor, 4 + self.playlists.len(), down);
+                if let Some(index) = self.sidebar_cursor.filter(|index| *index >= 4) {
+                    self.sidebar_scroll
+                        .scroll_to_item(index - 4, ScrollStrategy::Nearest);
+                }
+            }
+            KeyboardRegion::Queue => {
+                self.queue_cursor = advance_selection(self.queue_cursor, self.queue.len(), down);
+                if let Some(index) = self.queue_cursor {
+                    self.queue_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                }
+            }
+            KeyboardRegion::Content => {}
+        }
+        self.keyboard_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn start_track_from_keyboard(&mut self, track: Track, cx: &mut Context<Self>) {
+        if let Page::Playlist(id) = &self.page
+            && let Some(index) = self
+                .tracks
+                .iter()
+                .position(|item| item.key() == track.key())
+        {
+            let id = id.clone();
+            let already_playing = self.track_is_active(&track);
+            self.collection_generation += 1;
+            self.pending_collection = None;
+            self.queue = self.tracks.clone();
+            self.queue_index = index;
+            self.queue_collection = Some(id);
+            self.queue_favorites_generation = None;
+            self.play_order.reset(self.queue.len(), index);
+            if !already_playing {
+                if self.track_is_selected(&track) {
+                    self.toggle_playback(cx);
+                } else {
+                    self.play_track(track, cx);
+                }
+            }
+            cx.notify();
+        } else if !self.track_is_active(&track) {
+            self.play_from_list(track, cx);
+        }
+    }
+
+    fn start_playlist_from_keyboard(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
+        if self.pending_collection.as_deref() == Some(&playlist.key()) {
+            return;
+        }
+        if self.queue_collection.as_deref() == Some(&playlist.key())
+            && (self.playing || (self.player_loading && self.play_when_ready))
+        {
+            return;
+        }
+        self.toggle_playlist(playlist, cx);
+    }
+
+    fn activate_keyboard_selection(
+        &mut self,
+        play: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.keyboard_region {
+            KeyboardRegion::Sidebar => {
+                let Some(index) = self.sidebar_cursor else {
+                    return;
+                };
+                if index < 4 {
+                    let page = [Page::Home, Page::Feed, Page::Search, Page::Library][index].clone();
+                    self.navigate_to(page, cx);
+                    self.keyboard_region = KeyboardRegion::Content;
+                } else if let Some(playlist) = self.playlists.get(index - 4).cloned() {
+                    if play {
+                        self.start_playlist_from_keyboard(playlist, cx);
+                    } else {
+                        self.open_playlist(playlist, cx);
+                        self.keyboard_region = KeyboardRegion::Content;
+                    }
+                }
+            }
+            KeyboardRegion::Queue => {
+                if let Some(index) = self.queue_cursor
+                    && let Some(track) = self.queue.get(index).cloned()
+                {
+                    self.collection_generation += 1;
+                    self.pending_collection = None;
+                    self.queue_index = index;
+                    self.play_order.reset(self.queue.len(), index);
+                    if !self.track_is_active(&track) {
+                        if self.track_is_selected(&track) {
+                            self.toggle_playback(cx);
+                        } else {
+                            self.play_track(track, cx);
+                        }
+                    }
+                    cx.notify();
+                }
+            }
+            KeyboardRegion::Content => {
+                if self.page == Page::Track {
+                    if let Some(track) = self.viewed_track.clone() {
+                        self.start_track_from_keyboard(track, cx);
+                    }
+                    return;
+                }
+                let Some(row) = self
+                    .content_cursor
+                    .and_then(|index| self.content_rows.get(index))
+                    .copied()
+                else {
+                    return;
+                };
+                match row {
+                    ContentRow::Track(index) => {
+                        if let Some(track) = self.tracks.get(index).cloned() {
+                            if play {
+                                self.start_track_from_keyboard(track, cx);
+                            } else {
+                                self.open_track(track, cx);
+                            }
+                        }
+                    }
+                    ContentRow::Playlist(source, index) => {
+                        let playlist = match source {
+                            PlaylistSource::Library => self.playlists.get(index),
+                            PlaylistSource::Search => self.search_playlists.get(index),
+                            PlaylistSource::Artist => self.artist_playlists.get(index),
+                        }
+                        .cloned();
+                        if let Some(playlist) = playlist {
+                            if play {
+                                self.start_playlist_from_keyboard(playlist, cx);
+                            } else {
+                                self.open_playlist(playlist, cx);
+                            }
+                        }
+                    }
+                    ContentRow::Artist(following, index) if !play => {
+                        let user = if following {
+                            self.following.get(index)
+                        } else {
+                            self.search_users.get(index)
+                        }
+                        .cloned();
+                        if let Some(user) = user {
+                            self.open_artist(user, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        self.keyboard_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn change_tab_from_keyboard(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.keyboard_region != KeyboardRegion::Content {
+            return;
+        }
+        let (tabs, selected): (&[&'static str], &str) = match self.page {
+            Page::Library => (
+                &[
+                    "Favorites",
+                    "Playlists",
+                    "Albums",
+                    "Stations",
+                    "Following",
+                    "History",
+                ],
+                self.library_tab,
+            ),
+            Page::Artist(_) => (
+                &[
+                    "All",
+                    "Popular tracks",
+                    "Tracks",
+                    "Albums",
+                    "Playlists",
+                    "Reposts",
+                ],
+                self.artist_tab,
+            ),
+            Page::Search => (&["Tracks", "Artists", "Playlists"], self.search_tab),
+            _ => return,
+        };
+        let current = tabs.iter().position(|tab| *tab == selected).unwrap_or(0);
+        let next = if forward {
+            (current + 1).min(tabs.len() - 1)
+        } else {
+            current.saturating_sub(1)
+        };
+        if current == next {
+            return;
+        }
+        let tab = tabs[next];
+        match self.page {
+            Page::Library => self.select_library_tab(tab, cx),
+            Page::Artist(_) => {
+                self.remember(cx);
+                self.select_artist_tab(tab, cx);
+            }
+            Page::Search => {
+                self.remember(cx);
+                self.search_tab = tab;
+                self.search(cx);
+            }
+            _ => {}
+        }
+    }
+
+    fn navigate_to(&mut self, page: Page, cx: &mut Context<Self>) {
+        if self.page == page {
+            return;
+        }
+        self.remember(cx);
+        self.page = page.clone();
+        self.content_scroll.scroll_to(ListOffset::default());
+        self.status = None;
+        self.request_generation += 1;
+        self.loading = false;
+        if page == Page::Feed || (page == Page::Home && self.user.is_some()) {
+            self.load_tracks("Feed".into(), |token| api::feed(&token), cx);
+        }
+        if page == Page::Search && !self.search_input.read(cx).value().trim().is_empty() {
+            self.search(cx);
+        }
+        if page == Page::Library && self.library_tab == "History" {
+            self.load_tracks("History".into(), |token| api::history(&token), cx);
+        }
+        if page == Page::Library && self.library_tab == "Following" {
+            self.load_following(cx);
+        }
+        if page == Page::Library && self.library_tab == "Favorites" {
+            self.load_favorites(cx);
+        }
+        cx.notify();
+    }
+
+    fn select_library_tab(&mut self, tab: &'static str, cx: &mut Context<Self>) {
+        if self.library_tab != tab {
+            self.remember(cx);
+        }
+        self.library_tab = tab;
+        self.status = None;
+        self.tracks.clear();
+        self.request_generation += 1;
+        self.loading = false;
+        if tab == "Favorites" {
+            self.load_favorites(cx);
+        } else if tab == "Following" {
+            self.load_following(cx);
+        } else if tab == "History" {
+            self.load_tracks("History".into(), |token| api::history(&token), cx);
+        }
+        cx.notify();
+    }
+
+    fn nav_button(
+        &self,
+        label: &'static str,
+        page: Page,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> Button {
         let selected = self.page == page;
         left_button(label, label)
             .selected(selected)
+            .when(
+                self.keyboard_region == KeyboardRegion::Sidebar
+                    && self.sidebar_cursor == Some(index),
+                |button| button.border_1().border_color(cx.theme().ring),
+            )
             .on_click(cx.listener(move |this, _, _, cx| {
-                if this.page == page {
-                    return;
-                }
-                this.remember(cx);
-                this.page = page.clone();
-                this.content_scroll.scroll_to(ListOffset::default());
-                this.status = None;
-                this.request_generation += 1;
-                this.loading = false;
-                if page == Page::Feed || (page == Page::Home && this.user.is_some()) {
-                    this.load_tracks("Feed".into(), |token| api::feed(&token), cx);
-                }
-                if page == Page::Search && !this.search_input.read(cx).value().trim().is_empty() {
-                    this.search(cx);
-                }
-                if page == Page::Library && this.library_tab == "History" {
-                    this.load_tracks("History".into(), |token| api::history(&token), cx);
-                }
-                if page == Page::Library && this.library_tab == "Following" {
-                    this.load_following(cx);
-                }
-                if page == Page::Library && this.library_tab == "Favorites" {
-                    this.load_favorites(cx);
-                }
-                cx.notify();
+                this.keyboard_region = KeyboardRegion::Content;
+                this.navigate_to(page.clone(), cx);
             }))
     }
     fn sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1914,10 +2292,10 @@ impl SoundCumulus {
             .bg(cx.theme().sidebar)
             .border_r_1()
             .border_color(cx.theme().border)
-            .child(self.nav_button("Home", Page::Home, cx))
-            .child(self.nav_button("Feed", Page::Feed, cx))
-            .child(self.nav_button("Search", Page::Search, cx))
-            .child(self.nav_button("Library", Page::Library, cx))
+            .child(self.nav_button("Home", Page::Home, 0, cx))
+            .child(self.nav_button("Feed", Page::Feed, 1, cx))
+            .child(self.nav_button("Search", Page::Search, 2, cx))
+            .child(self.nav_button("Library", Page::Library, 3, cx))
             .child(
                 div()
                     .pt_6()
@@ -1949,8 +2327,18 @@ impl SoundCumulus {
                                         SharedString::from(format!("playlist-{}", playlist.key())),
                                         playlist.title.clone(),
                                     )
+                                    .selected(
+                                        this.keyboard_region == KeyboardRegion::Sidebar
+                                            && this.sidebar_cursor == Some(ix + 4),
+                                    )
+                                    .when(
+                                        this.keyboard_region == KeyboardRegion::Sidebar
+                                            && this.sidebar_cursor == Some(ix + 4),
+                                        |button| button.border_1().border_color(cx.theme().ring),
+                                    )
                                     .on_click(cx.listener(
                                         move |this, _, _, cx| {
+                                            this.keyboard_region = KeyboardRegion::Content;
                                             this.open_playlist(playlist.clone(), cx)
                                         },
                                     )),
@@ -1959,6 +2347,7 @@ impl SoundCumulus {
                             .collect::<Vec<_>>()
                     }),
                 )
+                .track_scroll(&self.sidebar_scroll)
                 .flex_1()
                 .min_h_0(),
             );
@@ -2064,26 +2453,39 @@ impl SoundCumulus {
                 range
                     .map(|index| {
                         let track = this.queue[index].clone();
-                        div().pb_1().child(
-                            left_button(
-                                SharedString::from(format!("queue-{}", track.key())),
-                                track.title.clone(),
-                            )
-                            .selected(index == this.queue_index)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.collection_generation += 1;
-                                    this.pending_collection = None;
-                                    this.queue_index = index;
-                                    this.play_order.reset(this.queue.len(), index);
-                                    this.play_track(track.clone(), cx);
+                        div()
+                            .pb_1()
+                            .rounded_md()
+                            .when(
+                                this.keyboard_region == KeyboardRegion::Queue
+                                    && this.queue_cursor == Some(index),
+                                |row| {
+                                    row.bg(cx.theme().muted)
+                                        .border_1()
+                                        .border_color(cx.theme().ring)
                                 },
-                            )),
-                        )
+                            )
+                            .child(
+                                left_button(
+                                    SharedString::from(format!("queue-{}", track.key())),
+                                    track.title.clone(),
+                                )
+                                .selected(index == this.queue_index)
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.collection_generation += 1;
+                                        this.pending_collection = None;
+                                        this.queue_index = index;
+                                        this.play_order.reset(this.queue.len(), index);
+                                        this.play_track(track.clone(), cx);
+                                    },
+                                )),
+                            )
                     })
                     .collect::<Vec<_>>()
             }),
         )
+        .track_scroll(&self.queue_scroll)
         .flex_1()
         .min_h_0()
         .into_any_element()
@@ -2368,7 +2770,7 @@ impl SoundCumulus {
                                 .focus_handle(cx)
                                 .is_focused(window)
                             {
-                                window.blur(cx);
+                                this.keyboard_focus.focus(window, cx);
                             }
                         }))
                         .child(Input::new(&self.search_input)),
@@ -2421,7 +2823,16 @@ impl SoundCumulus {
                 .child(self.comment_row(&self.viewed_comments[ix], ix, "detail", cx))
                 .into_any_element(),
         };
-        div().w_full().px_8().child(item).into_any_element()
+        div()
+            .w_full()
+            .px_8()
+            .when(
+                self.keyboard_region == KeyboardRegion::Content
+                    && self.content_cursor == Some(index - 1),
+                |row| row.bg(cx.theme().muted),
+            )
+            .child(item)
+            .into_any_element()
     }
 
     fn content_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2549,28 +2960,7 @@ impl SoundCumulus {
                             .label(tab)
                             .selected(self.library_tab == tab)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.library_tab != tab {
-                                    this.remember(cx);
-                                }
-                                this.library_tab = tab;
-                                this.status = None;
-                                this.tracks.clear();
-                                this.request_generation += 1;
-                                this.loading = false;
-                                if tab == "Favorites" {
-                                    this.load_favorites(cx);
-                                }
-                                if tab == "Following" {
-                                    this.load_following(cx);
-                                }
-                                if tab == "History" {
-                                    this.load_tracks(
-                                        "History".into(),
-                                        |token| api::history(&token),
-                                        cx,
-                                    );
-                                }
-                                cx.notify();
+                                this.select_library_tab(tab, cx);
                             })),
                     );
                 }
@@ -2775,6 +3165,76 @@ impl Render for SoundCumulus {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .key_context(if self.keyboard_focus.is_focused(window) {
+                "SoundCumulus ListNavigation"
+            } else {
+                "SoundCumulus"
+            })
+            .track_focus(&self.keyboard_focus)
+            .on_action(cx.listener(|this, _: &TogglePlayback, _, cx| this.toggle_playback(cx)))
+            .on_action(cx.listener(|this, _: &MoveSelectionUp, window, cx| {
+                this.move_keyboard_selection(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &MoveSelectionDown, window, cx| {
+                this.move_keyboard_selection(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ActivateSelection, window, cx| {
+                this.activate_keyboard_selection(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PlaySelection, window, cx| {
+                this.activate_keyboard_selection(true, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PreviousTrack, _, cx| {
+                this.shift_queue(false, false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextTrack, _, cx| {
+                this.shift_queue(true, false, cx);
+            }))
+            .on_action(
+                cx.listener(|this, _: &PreviousTab, _, cx| {
+                    this.change_tab_from_keyboard(false, cx)
+                }),
+            )
+            .on_action(
+                cx.listener(|this, _: &NextTab, _, cx| this.change_tab_from_keyboard(true, cx)),
+            )
+            .on_action(cx.listener(|this, _: &FocusSearch, window, cx| {
+                this.search_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateBack, window, cx| {
+                this.keyboard_region = KeyboardRegion::Content;
+                this.history_step(true, window, cx);
+                this.keyboard_focus.focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &NavigateForward, window, cx| {
+                this.keyboard_region = KeyboardRegion::Content;
+                this.history_step(false, window, cx);
+                this.keyboard_focus.focus(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &FocusSidebar, window, cx| {
+                this.keyboard_region = KeyboardRegion::Sidebar;
+                this.sidebar_cursor = Some(
+                    this.sidebar_cursor
+                        .unwrap_or(0)
+                        .min(3 + this.playlists.len()),
+                );
+                this.keyboard_focus.focus(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusQueue, window, cx| {
+                this.keyboard_region = KeyboardRegion::Queue;
+                this.queue_cursor = (!this.queue.is_empty())
+                    .then_some(this.queue_index.min(this.queue.len().saturating_sub(1)));
+                if let Some(index) = this.queue_cursor {
+                    this.queue_scroll
+                        .scroll_to_item(index, ScrollStrategy::Nearest);
+                }
+                this.keyboard_focus.focus(window, cx);
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .bg(cx.theme().background)
@@ -2785,10 +3245,44 @@ impl Render for SoundCumulus {
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(self.sidebar(cx))
-                    .child(self.content(cx))
                     .child(
                         div()
+                            .id("keyboard-sidebar")
+                            .h_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.keyboard_region = KeyboardRegion::Sidebar;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.sidebar(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("keyboard-content")
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.keyboard_region = KeyboardRegion::Content;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(self.content(cx)),
+                    )
+                    .child(
+                        div()
+                            .id("keyboard-queue")
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.keyboard_region = KeyboardRegion::Queue;
+                                    cx.notify();
+                                }),
+                            )
                             .w_64()
                             .h_full()
                             .flex_shrink_0()
@@ -2808,8 +3302,19 @@ impl Render for SoundCumulus {
 
 #[cfg(test)]
 mod tests {
-    use super::{ContentRevision, ContentRow, Page, update_content_list};
+    use super::{ContentRevision, ContentRow, Page, advance_selection, update_content_list};
     use gpui_kit::{ListAlignment, ListOffset, ListState, px};
+
+    #[test]
+    fn keyboard_selection_handles_empty_lists_and_list_changes() {
+        assert_eq!(advance_selection(None, 0, true), None);
+        assert_eq!(advance_selection(None, 3, true), Some(0));
+        assert_eq!(advance_selection(None, 3, false), Some(2));
+        assert_eq!(advance_selection(Some(0), 3, false), Some(0));
+        assert_eq!(advance_selection(Some(2), 3, true), Some(2));
+        assert_eq!(advance_selection(Some(9), 3, true), Some(2));
+        assert_eq!(advance_selection(Some(9), 3, false), Some(2));
+    }
 
     #[test]
     fn appending_favorites_preserves_scroll_and_new_search_resets_it() {
