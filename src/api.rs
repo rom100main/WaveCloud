@@ -54,8 +54,6 @@ pub struct Track {
     #[serde(default)]
     pub artwork_url: Option<String>,
     #[serde(default)]
-    pub permalink_url: Option<String>,
-    #[serde(default)]
     pub media: Option<Media>,
 }
 

@@ -2655,7 +2655,6 @@ impl SoundCumulus {
                 if let Some(track) = &self.viewed_track {
                     let artist = track.user.clone();
                     let artwork_track = track.clone();
-                    let permalink = track.permalink_url.clone();
                     let artwork = playback_artwork(
                         "detail-artwork",
                         track
@@ -2729,15 +2728,7 @@ impl SoundCumulus {
                                     0
                                 })))
                                 .child(time(track.duration)),
-                        )
-                        .when_some(permalink, |content, url| {
-                            content.child(
-                                Button::new("view-on-soundcloud")
-                                    .ghost()
-                                    .label("Open on SoundCloud ↗")
-                                    .on_click(move |_, _, cx| cx.open_url(&url)),
-                            )
-                        });
+                        );
                     if let Some(description) = &track.description
                         && !description.is_empty()
                     {
