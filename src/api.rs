@@ -185,12 +185,23 @@ fn safe_page_url(mut url: reqwest::Url) -> Result<reqwest::Url, String> {
     Ok(url)
 }
 fn all_pages<T: serde::de::DeserializeOwned>(token: &str, path: &str) -> Result<Vec<T>, String> {
+    let mut result = Vec::new();
+    visit_pages(token, path, |page| {
+        result.extend(page);
+        true
+    })?;
+    Ok(result)
+}
+fn visit_pages<T: serde::de::DeserializeOwned>(
+    token: &str,
+    path: &str,
+    mut on_page: impl FnMut(Vec<T>) -> bool,
+) -> Result<(), String> {
     let first = format!("https://api-v2.soundcloud.com{path}");
     let mut first = reqwest::Url::parse(&first).map_err(|_| "Invalid SoundCloud URL")?;
     first.query_pairs_mut().append_pair("limit", "150");
     let mut next = Some(first);
     let mut seen = std::collections::HashSet::new();
-    let mut result = Vec::new();
     let client = client()?;
     while let Some(url) = next {
         let url = safe_page_url(url)?;
@@ -213,14 +224,16 @@ fn all_pages<T: serde::de::DeserializeOwned>(token: &str, path: &str) -> Result<
             .map_err(|e| format!("Couldn’t read SoundCloud data: {e}"))?
         {
             Collection::Items(items) => {
-                result.extend(items);
+                on_page(items);
                 next = None;
             }
             Collection::Page {
                 collection,
                 _next_href,
             } => {
-                result.extend(collection);
+                if !on_page(collection) {
+                    break;
+                }
                 next = _next_href
                     .map(|value| reqwest::Url::parse(&value))
                     .transpose()
@@ -228,7 +241,7 @@ fn all_pages<T: serde::de::DeserializeOwned>(token: &str, path: &str) -> Result<
             }
         }
     }
-    Ok(result)
+    Ok(())
 }
 pub fn me(token: &str) -> Result<User, String> {
     get(token, "/me", &[])
@@ -320,8 +333,23 @@ pub fn feed(token: &str) -> Result<Vec<Track>, String> {
 pub fn history(token: &str) -> Result<Vec<Track>, String> {
     wrapped_tracks(token, "/me/play-history/tracks", "track")
 }
-pub fn favorites(token: &str, user_id: &str) -> Result<Vec<Track>, String> {
-    wrapped_tracks(token, &format!("/users/{user_id}/track_likes"), "track")
+pub fn favorites_pages(
+    token: &str,
+    user_id: &str,
+    mut on_page: impl FnMut(Vec<Track>) -> bool,
+) -> Result<(), String> {
+    visit_pages(
+        token,
+        &format!("/users/{user_id}/track_likes"),
+        |page: Vec<serde_json::Value>| {
+            let tracks = page
+                .into_iter()
+                .filter_map(|value| value.get("track").cloned())
+                .filter_map(|value| serde_json::from_value(value).ok())
+                .collect();
+            on_page(tracks)
+        },
+    )
 }
 pub fn following(token: &str, user_id: &str) -> Result<Vec<User>, String> {
     all_pages(token, &format!("/users/{user_id}/followings"))

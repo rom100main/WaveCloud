@@ -4,7 +4,6 @@ use crate::comment_timeline::CommentTimeline;
 use crate::login::LoginView;
 #[cfg(target_os = "macos")]
 use crate::player::Player;
-#[cfg(target_os = "macos")]
 use futures::StreamExt;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::slider::{Slider as WaveSlider, SliderIndicator, SliderThumb, SliderTrack};
@@ -100,6 +99,68 @@ impl PartialEq for User {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ContentRow {
+    Track(usize),
+    Playlist(PlaylistSource, usize),
+    Artist(bool, usize),
+    Comment(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlaylistSource {
+    Library,
+    Search,
+    Artist,
+}
+
+#[derive(Clone, PartialEq)]
+struct ContentRevision {
+    page: Page,
+    library_tab: &'static str,
+    search_tab: &'static str,
+    artist_tab: &'static str,
+    request_generation: u64,
+    play_generation: u64,
+    loading: bool,
+    signed_in: bool,
+    status: Option<String>,
+    lengths: [usize; 7],
+}
+
+fn update_content_list(
+    state: &ListState,
+    previous: Option<&ContentRevision>,
+    revision: &ContentRevision,
+    old_rows: &[ContentRow],
+    rows: &[ContentRow],
+) {
+    let append = previous.is_some_and(|previous| {
+        previous.page == revision.page
+            && previous.library_tab == revision.library_tab
+            && previous.search_tab == revision.search_tab
+            && previous.artist_tab == revision.artist_tab
+            && previous.request_generation == revision.request_generation
+            && previous.play_generation == revision.play_generation
+            && previous.signed_in == revision.signed_in
+            && rows.starts_with(old_rows)
+    });
+    if append {
+        let old_count = old_rows.len();
+        if previous
+            .is_some_and(|old| old.loading != revision.loading || old.status != revision.status)
+            || (old_count == 0 && !rows.is_empty())
+        {
+            state.splice(0..1, 1);
+        }
+        if rows.len() > old_count {
+            state.splice(old_count + 1..old_count + 1, rows.len() - old_count);
+        }
+    } else {
+        state.reset_with_uniform_height(1 + rows.len(), px(80.));
+    }
+}
+
 #[derive(Clone)]
 struct NavigationSnapshot {
     page: Page,
@@ -121,7 +182,10 @@ pub struct SoundCumulus {
     back_stack: Vec<NavigationSnapshot>,
     forward_stack: Vec<NavigationSnapshot>,
     submitted_query: String,
-    content_scroll: ScrollHandle,
+    content_scroll: ListState,
+    content_rows: Vec<ContentRow>,
+    content_revision: Option<ContentRevision>,
+    _content_subscription: Subscription,
     library_tab: &'static str,
     search_tab: &'static str,
     search_users: Vec<User>,
@@ -149,6 +213,7 @@ pub struct SoundCumulus {
     tracks: Vec<Track>,
     selected: Option<Track>,
     queue: Vec<Track>,
+    queue_favorites_generation: Option<u64>,
     session_history: Vec<Track>,
     queue_index: usize,
     waveform: Vec<u32>,
@@ -179,7 +244,7 @@ impl SoundCumulus {
                     this.status = None;
                     this.request_generation += 1;
                     this.loading = false;
-                    this.content_scroll.set_offset(point(px(0.), px(0.)));
+                    this.content_scroll.scroll_to(ListOffset::default());
                     let query = this.search_input.read(cx).value().trim().to_string();
                     if !query.is_empty() {
                         this.submitted_query = query;
@@ -220,6 +285,7 @@ impl SoundCumulus {
                     .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
             }
         });
+        let content_subscription = cx.observe_self(|this, _| this.sync_content_rows());
         Self {
             seek_slider,
             detail_seek_slider,
@@ -235,7 +301,10 @@ impl SoundCumulus {
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             submitted_query: String::new(),
-            content_scroll: ScrollHandle::default(),
+            content_scroll: ListState::new(1, ListAlignment::Top, px(300.)),
+            content_rows: Vec::new(),
+            content_revision: None,
+            _content_subscription: content_subscription,
             library_tab: "Favorites",
             search_tab: "Tracks",
             search_users: Vec::new(),
@@ -253,6 +322,7 @@ impl SoundCumulus {
             tracks: Vec::new(),
             selected: None,
             queue: Vec::new(),
+            queue_favorites_generation: None,
             session_history: Vec::new(),
             queue_index: 0,
             waveform: Vec::new(),
@@ -268,6 +338,103 @@ impl SoundCumulus {
             loading: false,
             request_generation: 0,
         }
+    }
+    fn sync_content_rows(&mut self) {
+        let revision = ContentRevision {
+            page: self.page.clone(),
+            library_tab: self.library_tab,
+            search_tab: self.search_tab,
+            artist_tab: self.artist_tab,
+            request_generation: self.request_generation,
+            play_generation: self.play_generation,
+            loading: self.loading,
+            signed_in: self.user.is_some(),
+            status: self.status.clone(),
+            lengths: [
+                self.tracks.len(),
+                self.playlists.len(),
+                self.artist_playlists.len(),
+                self.following.len(),
+                self.search_users.len(),
+                self.search_playlists.len(),
+                self.comments.len(),
+            ],
+        };
+        if self.content_revision.as_ref() == Some(&revision) {
+            return;
+        }
+        let mut rows = Vec::new();
+        match &self.page {
+            Page::Home if self.user.is_some() => {
+                if !self.loading {
+                    rows.extend((0..self.tracks.len()).map(ContentRow::Track));
+                }
+            }
+            Page::Feed | Page::Playlist(_) => {
+                if !self.loading {
+                    rows.extend((0..self.tracks.len()).map(ContentRow::Track));
+                }
+            }
+            Page::Search if self.search_tab == "Tracks" => {
+                if !self.loading {
+                    rows.extend((0..self.tracks.len()).map(ContentRow::Track));
+                }
+            }
+            Page::Search if self.search_tab == "Artists" => {
+                rows.extend((0..self.search_users.len()).map(|ix| ContentRow::Artist(false, ix)));
+            }
+            Page::Search => rows.extend(
+                (0..self.search_playlists.len())
+                    .map(|ix| ContentRow::Playlist(PlaylistSource::Search, ix)),
+            ),
+            Page::Library if matches!(self.library_tab, "Favorites" | "History") => {
+                if !self.loading || self.library_tab == "Favorites" {
+                    rows.extend((0..self.tracks.len()).map(ContentRow::Track));
+                }
+            }
+            Page::Library if self.library_tab == "Following" => {
+                rows.extend((0..self.following.len()).map(|ix| ContentRow::Artist(true, ix)));
+            }
+            Page::Library => rows.extend(
+                self.playlists
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, item)| match self.library_tab {
+                        "Albums" => item.is_album,
+                        "Stations" => item.kind == "system-playlist",
+                        _ => !item.is_album && item.kind != "system-playlist",
+                    })
+                    .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Library, ix)),
+            ),
+            Page::Artist(_) => {
+                rows.extend(
+                    self.artist_playlists
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, item)| match self.artist_tab {
+                            "Albums" => item.is_album,
+                            "Playlists" => !item.is_album,
+                            "All" | "Reposts" => true,
+                            _ => false,
+                        })
+                        .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Artist, ix)),
+                );
+                if !matches!(self.artist_tab, "Albums" | "Playlists") && !self.loading {
+                    rows.extend((0..self.tracks.len()).map(ContentRow::Track));
+                }
+            }
+            Page::Track => rows.extend((0..self.comments.len()).map(ContentRow::Comment)),
+            Page::Home => {}
+        }
+        update_content_list(
+            &self.content_scroll,
+            self.content_revision.as_ref(),
+            &revision,
+            &self.content_rows,
+            &rows,
+        );
+        self.content_rows = rows;
+        self.content_revision = Some(revision);
     }
     fn snapshot(&self, cx: &App) -> NavigationSnapshot {
         NavigationSnapshot {
@@ -327,7 +494,7 @@ impl SoundCumulus {
             .update(cx, |input, cx| input.set_value(target.query, window, cx));
         self.loading = false;
         self.status = None;
-        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.content_scroll.scroll_to(ListOffset::default());
         if target.loading {
             match self.page.clone() {
                 Page::Home | Page::Feed => {
@@ -335,12 +502,7 @@ impl SoundCumulus {
                 }
                 Page::Search => self.search(cx),
                 Page::Library if self.library_tab == "Favorites" => {
-                    let id = self.user.as_ref().map(User::key).unwrap_or_default();
-                    self.load_tracks(
-                        "Favorites".into(),
-                        move |token| api::favorites(&token, &id),
-                        cx,
-                    );
+                    self.load_favorites(cx);
                 }
                 Page::Library if self.library_tab == "History" => {
                     self.load_tracks("History".into(), |token| api::history(&token), cx)
@@ -450,6 +612,7 @@ impl SoundCumulus {
         self.playlists.clear();
         self.tracks.clear();
         self.queue.clear();
+        self.queue_favorites_generation = None;
         self.session_history.clear();
         self.selected = None;
         self.comments.clear();
@@ -502,6 +665,65 @@ impl SoundCumulus {
                 }
                 cx.notify();
             });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn load_favorites(&mut self, cx: &mut Context<Self>) {
+        if self.token.is_empty() {
+            self.status = Some("Connect your SoundCloud account first.".into());
+            cx.notify();
+            return;
+        }
+        self.request_generation += 1;
+        let generation = self.request_generation;
+        self.loading = true;
+        self.status = None;
+        self.title = "Favorites".into();
+        self.tracks.clear();
+        let token = self.token.clone();
+        let user_id = self.user.as_ref().map(User::key).unwrap_or_default();
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
+        cx.background_spawn(async move {
+            let result = api::favorites_pages(&token, &user_id, |tracks| {
+                sender.unbounded_send(Ok(Some(tracks))).is_ok()
+            });
+            let _ = sender.unbounded_send(result.map(|()| None));
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            let mut seen = std::collections::HashSet::new();
+            while let Some(result) = receiver.next().await {
+                let keep_receiving = this
+                    .update(cx, |this, cx| {
+                        if this.request_generation != generation {
+                            return false;
+                        }
+                        match result {
+                            Ok(Some(tracks)) => {
+                                let tracks: Vec<_> = tracks
+                                    .into_iter()
+                                    .filter(|track| seen.insert(track.key()))
+                                    .collect();
+                                if this.queue_favorites_generation == Some(generation) {
+                                    this.queue.extend(tracks.iter().cloned());
+                                }
+                                this.tracks.extend(tracks);
+                            }
+                            Ok(None) => this.loading = false,
+                            Err(error) => {
+                                this.loading = false;
+                                this.status = Some(error);
+                            }
+                        }
+                        cx.notify();
+                        this.loading
+                    })
+                    .unwrap_or(false);
+                if !keep_receiving {
+                    break;
+                }
+            }
         })
         .detach();
         cx.notify();
@@ -572,7 +794,7 @@ impl SoundCumulus {
     fn open_playlist(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
         self.remember(cx);
         self.page = Page::Playlist(playlist.key());
-        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.content_scroll.scroll_to(ListOffset::default());
         self.load_tracks(
             playlist.title.clone(),
             move |token| api::playlist(&token, &playlist.key()).map(|p| p.tracks),
@@ -582,7 +804,7 @@ impl SoundCumulus {
     fn open_artist(&mut self, user: User, cx: &mut Context<Self>) {
         self.remember(cx);
         self.page = Page::Artist(user.clone());
-        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.content_scroll.scroll_to(ListOffset::default());
         self.select_artist_tab("All", cx);
     }
     fn load_following(&mut self, cx: &mut Context<Self>) {
@@ -847,6 +1069,9 @@ impl SoundCumulus {
     }
     fn open_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.remember(cx);
+        self.queue_favorites_generation =
+            (self.page == Page::Library && self.library_tab == "Favorites" && self.loading)
+                .then_some(self.request_generation);
         self.queue = self.tracks.clone();
         self.queue_index = self
             .queue
@@ -857,7 +1082,7 @@ impl SoundCumulus {
             self.queue.push(track.clone());
         }
         self.page = Page::Track;
-        self.content_scroll.set_offset(point(px(0.), px(0.)));
+        self.content_scroll.scroll_to(ListOffset::default());
         self.play_track(track, cx);
     }
     fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -1310,7 +1535,7 @@ impl SoundCumulus {
                 }
                 this.remember(cx);
                 this.page = page.clone();
-                this.content_scroll.set_offset(point(px(0.), px(0.)));
+                this.content_scroll.scroll_to(ListOffset::default());
                 this.status = None;
                 this.request_generation += 1;
                 this.loading = false;
@@ -1327,12 +1552,7 @@ impl SoundCumulus {
                     this.load_following(cx);
                 }
                 if page == Page::Library && this.library_tab == "Favorites" {
-                    let id = this.user.as_ref().map(User::key).unwrap_or_default();
-                    this.load_tracks(
-                        "Favorites".into(),
-                        move |token| api::favorites(&token, &id),
-                        cx,
-                    );
+                    this.load_favorites(cx);
                 }
                 cx.notify();
             }))
@@ -1341,9 +1561,9 @@ impl SoundCumulus {
         let mut side = div()
             .w_56()
             .h_full()
+            .min_h_0()
             .flex_shrink_0()
             .id("sidebar")
-            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap_2()
@@ -1372,26 +1592,39 @@ impl SoundCumulus {
                     .child("Connect to see your playlists"),
             );
         }
-        for playlist in &self.playlists {
-            let playlist = playlist.clone();
+        if !self.playlists.is_empty() {
             side = side.child(
-                left_button(
-                    SharedString::from(format!("playlist-{}", playlist.key())),
-                    playlist.title.clone(),
+                uniform_list(
+                    "sidebar-playlists",
+                    self.playlists.len(),
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        range
+                            .map(|ix| {
+                                let playlist = this.playlists[ix].clone();
+                                div().pb_2().child(
+                                    left_button(
+                                        SharedString::from(format!("playlist-{}", playlist.key())),
+                                        playlist.title.clone(),
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.open_playlist(playlist.clone(), cx)
+                                        },
+                                    )),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
                 )
-                .on_click(
-                    cx.listener(move |this, _, _, cx| this.open_playlist(playlist.clone(), cx)),
-                ),
+                .flex_1()
+                .min_h_0(),
             );
         }
         side
     }
-    fn track_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn track_list(&self, tracks: &[Track], cx: &mut Context<Self>) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_1();
-        if self.loading {
-            return list.child("Loading…");
-        }
-        if self.tracks.is_empty() {
+        if tracks.is_empty() {
             return list.child(
                 div()
                     .py_6()
@@ -1399,7 +1632,7 @@ impl SoundCumulus {
                     .child("No tracks to show yet"),
             );
         }
-        for track in &self.tracks {
+        for track in tracks {
             let selected_track = track.clone();
             let artist = track.user.clone();
             let duration = time(track.duration);
@@ -1472,37 +1705,40 @@ impl SoundCumulus {
         list
     }
     fn render_queue(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut list = div()
-            .id("queue")
-            .overflow_y_scroll()
-            .flex_1()
-            .min_h_0()
-            .flex()
-            .flex_col()
-            .gap_1();
         if self.queue.is_empty() {
-            list = list.child(
-                div()
-                    .text_sm()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("Your queue is empty"),
-            );
+            return div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Your queue is empty")
+                .into_any_element();
         }
-        for (index, track) in self.queue.iter().enumerate() {
-            let track = track.clone();
-            list = list.child(
-                left_button(
-                    SharedString::from(format!("queue-{}", track.key())),
-                    track.title.clone(),
-                )
-                .selected(index == self.queue_index)
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.queue_index = index;
-                    this.play_track(track.clone(), cx);
-                })),
-            );
-        }
-        list.into_any_element()
+        uniform_list(
+            "queue",
+            self.queue.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                range
+                    .map(|index| {
+                        let track = this.queue[index].clone();
+                        div().pb_1().child(
+                            left_button(
+                                SharedString::from(format!("queue-{}", track.key())),
+                                track.title.clone(),
+                            )
+                            .selected(index == this.queue_index)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.queue_index = index;
+                                    this.play_track(track.clone(), cx);
+                                },
+                            )),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            }),
+        )
+        .flex_1()
+        .min_h_0()
+        .into_any_element()
     }
     fn player_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let title = self
@@ -1605,7 +1841,7 @@ impl SoundCumulus {
                                 this.remember(cx);
                             }
                             this.page = Page::Track;
-                            this.content_scroll.set_offset(point(px(0.), px(0.)));
+                            this.content_scroll.scroll_to(ListOffset::default());
                             cx.notify();
                         }
                     })),
@@ -1716,15 +1952,60 @@ impl SoundCumulus {
             )
             .child(account)
     }
-    fn content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn content(&self, cx: &mut Context<Self>) -> AnyElement {
+        list(
+            self.content_scroll.clone(),
+            cx.processor(|this, index, window, cx| this.content_item(index, window, cx)),
+        )
+        .flex_1()
+        .min_w_0()
+        .h_full()
+        .into_any_element()
+    }
+
+    fn content_item(&self, index: usize, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if index == 0 {
+            return self.content_header(window, cx);
+        }
+        let Some(row) = self.content_rows.get(index - 1).copied() else {
+            return div().into_any_element();
+        };
+        let item = match row {
+            ContentRow::Track(ix) => self
+                .track_list(&self.tracks[ix..=ix], cx)
+                .into_any_element(),
+            ContentRow::Playlist(source, ix) => {
+                let playlist = match source {
+                    PlaylistSource::Library => &self.playlists[ix],
+                    PlaylistSource::Search => &self.search_playlists[ix],
+                    PlaylistSource::Artist => &self.artist_playlists[ix],
+                };
+                self.playlist_buttons(std::slice::from_ref(playlist), cx)
+            }
+            ContentRow::Artist(following, ix) => {
+                let (user, namespace) = if following {
+                    (&self.following[ix], "following")
+                } else {
+                    (&self.search_users[ix], "search-artist")
+                };
+                self.artist_list(std::slice::from_ref(user), namespace, cx)
+            }
+            ContentRow::Comment(ix) => div()
+                .py_3()
+                .border_b_1()
+                .border_color(cx.theme().border)
+                .child(self.comment_row(&self.comments[ix], ix, "detail", cx))
+                .into_any_element(),
+        };
+        div().w_full().px_8().child(item).into_any_element()
+    }
+
+    fn content_header(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let mut content = div()
-            .flex_1()
-            .min_w_0()
-            .h_full()
-            .id("main-content")
-            .overflow_y_scroll()
-            .track_scroll(&self.content_scroll)
-            .p_8()
+            .w_full()
+            .px_8()
+            .pt_8()
+            .pb_5()
             .flex()
             .flex_col()
             .gap_5();
@@ -1762,8 +2043,7 @@ impl SoundCumulus {
                                 .text_xl()
                                 .font_semibold()
                                 .child("From your feed"),
-                        )
-                        .child(self.track_list(cx));
+                        );
                 } else {
                     #[cfg(target_os = "macos")]
                     if let Some(login) = &self.login {
@@ -1797,9 +2077,7 @@ impl SoundCumulus {
                 }
             }
             Page::Feed => {
-                content = content
-                    .child(div().text_3xl().font_bold().child("Feed"))
-                    .child(self.track_list(cx));
+                content = content.child(div().text_3xl().font_bold().child("Feed"));
             }
             Page::Search => {
                 content = content
@@ -1824,14 +2102,6 @@ impl SoundCumulus {
                         tabs
                     })
                     .child(div().text_lg().font_semibold().child(self.title.clone()));
-                if self.search_tab == "Tracks" {
-                    content = content.child(self.track_list(cx));
-                } else if self.search_tab == "Playlists" {
-                    content = content.child(self.playlist_buttons(&self.search_playlists, cx));
-                } else {
-                    content =
-                        content.child(self.artist_list(&self.search_users, "search-artist", cx));
-                }
             }
             Page::Library => {
                 content = content.child(div().text_3xl().font_bold().child("Library"));
@@ -1864,18 +2134,7 @@ impl SoundCumulus {
                                 this.request_generation += 1;
                                 this.loading = false;
                                 if tab == "Favorites" {
-                                    this.load_tracks(
-                                        "Favorites".into(),
-                                        {
-                                            let id = this
-                                                .user
-                                                .as_ref()
-                                                .map(User::key)
-                                                .unwrap_or_default();
-                                            move |token| api::favorites(&token, &id)
-                                        },
-                                        cx,
-                                    );
+                                    this.load_favorites(cx);
                                 }
                                 if tab == "Following" {
                                     this.load_following(cx);
@@ -1892,23 +2151,6 @@ impl SoundCumulus {
                     );
                 }
                 content = content.child(tabs);
-                if ["Favorites", "History"].contains(&self.library_tab) {
-                    content = content.child(self.track_list(cx));
-                } else if self.library_tab == "Following" {
-                    content = content.child(self.artist_list(&self.following, "following", cx));
-                } else {
-                    let list: Vec<_> = self
-                        .playlists
-                        .iter()
-                        .filter(|item| match self.library_tab {
-                            "Albums" => item.is_album,
-                            "Stations" => item.kind == "system-playlist",
-                            _ => !item.is_album && item.kind != "system-playlist",
-                        })
-                        .cloned()
-                        .collect();
-                    content = content.child(self.playlist_buttons(&list, cx));
-                }
             }
             Page::Playlist(_) => {
                 content = content
@@ -1918,8 +2160,7 @@ impl SoundCumulus {
                             .text_color(cx.theme().muted_foreground)
                             .child("PLAYLIST"),
                     )
-                    .child(div().text_3xl().font_bold().child(self.title.clone()))
-                    .child(self.track_list(cx));
+                    .child(div().text_3xl().font_bold().child(self.title.clone()));
             }
             Page::Artist(user) => {
                 content = content
@@ -1972,22 +2213,6 @@ impl SoundCumulus {
                     );
                 }
                 content = content.child(tabs);
-                if ["Albums", "Playlists"].contains(&self.artist_tab) {
-                    let list: Vec<_> = self
-                        .artist_playlists
-                        .iter()
-                        .filter(|item| item.is_album == (self.artist_tab == "Albums"))
-                        .cloned()
-                        .collect();
-                    content = content.child(self.playlist_buttons(&list, cx));
-                } else {
-                    if ["All", "Reposts"].contains(&self.artist_tab)
-                        && !self.artist_playlists.is_empty()
-                    {
-                        content = content.child(self.playlist_buttons(&self.artist_playlists, cx));
-                    }
-                    content = content.child(self.track_list(cx));
-                }
             }
             Page::Track => {
                 if let Some(track) = &self.selected {
@@ -2091,17 +2316,22 @@ impl SoundCumulus {
                                 .child("No comments to show"),
                         );
                     }
-                    for (index, comment) in self.comments.iter().enumerate() {
-                        content = content.child(
-                            div()
-                                .py_3()
-                                .border_b_1()
-                                .border_color(cx.theme().border)
-                                .child(self.comment_row(comment, index, "detail", cx)),
-                        );
-                    }
                 }
             }
+        }
+        if self.content_rows.is_empty()
+            && (matches!(
+                self.page,
+                Page::Feed | Page::Search | Page::Library | Page::Playlist(_) | Page::Artist(_)
+            ) || (self.page == Page::Home && self.user.is_some()))
+        {
+            content = content.child(div().text_color(cx.theme().muted_foreground).child(
+                if self.loading {
+                    "Loading…"
+                } else {
+                    "Nothing here yet"
+                },
+            ));
         }
         content.into_any_element()
     }
@@ -2121,7 +2351,7 @@ impl Render for SoundCumulus {
                     .flex_1()
                     .min_h_0()
                     .child(self.sidebar(cx))
-                    .child(self.content(window, cx))
+                    .child(self.content(cx))
                     .child(
                         div()
                             .w_64()
@@ -2138,5 +2368,49 @@ impl Render for SoundCumulus {
                     ),
             )
             .child(self.player_bar(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ContentRevision, ContentRow, Page, update_content_list};
+    use gpui_kit::{ListAlignment, ListOffset, ListState, px};
+
+    #[test]
+    fn appending_favorites_preserves_scroll_and_new_search_resets_it() {
+        let revision = ContentRevision {
+            page: Page::Library,
+            library_tab: "Favorites",
+            search_tab: "Tracks",
+            artist_tab: "All",
+            request_generation: 4,
+            play_generation: 0,
+            loading: true,
+            signed_in: true,
+            status: None,
+            lengths: [150, 0, 0, 0, 0, 0, 0],
+        };
+        let original: Vec<_> = (0..150).map(ContentRow::Track).collect();
+        let more: Vec<_> = (0..300).map(ContentRow::Track).collect();
+        let state =
+            ListState::new(151, ListAlignment::Top, px(300.)).with_uniform_item_height(px(80.));
+        state.scroll_to(ListOffset {
+            item_ix: 50,
+            offset_in_item: px(12.),
+        });
+
+        let mut appended = revision.clone();
+        appended.lengths[0] = 300;
+        appended.loading = false;
+        update_content_list(&state, Some(&revision), &appended, &original, &more);
+        assert_eq!(state.item_count(), 301);
+        assert_eq!(state.logical_scroll_top().item_ix, 50);
+        assert_eq!(state.logical_scroll_top().offset_in_item, px(12.));
+
+        let mut new_request = appended.clone();
+        new_request.request_generation += 1;
+        update_content_list(&state, Some(&appended), &new_request, &more, &original);
+        assert_eq!(state.item_count(), 151);
+        assert_eq!(state.logical_scroll_top().item_ix, 0);
     }
 }
