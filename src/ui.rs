@@ -83,6 +83,75 @@ fn artwork_button(id: impl Into<ElementId>, url: Option<&str>, label: String, cx
         .child(image)
 }
 
+fn playback_artwork(
+    id: impl Into<ElementId>,
+    url: Option<&str>,
+    title: &str,
+    size: Pixels,
+    active: bool,
+    cx: &App,
+) -> Button {
+    let id = id.into();
+    let group = SharedString::from(format!("artwork-{id:?}"));
+    let image = match url {
+        Some(url) => img(SharedString::from(url.to_owned()))
+            .size(size)
+            .rounded_md()
+            .into_any_element(),
+        None => div()
+            .size(size)
+            .rounded_md()
+            .bg(cx.theme().muted)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_color(cx.theme().muted_foreground)
+            .child("♫")
+            .into_any_element(),
+    };
+    Button::new(id)
+        .ghost()
+        .p_0()
+        .size(size)
+        .flex_shrink_0()
+        .accessibility_label(format!("{} {title}", if active { "Pause" } else { "Play" }))
+        .child(
+            div()
+                .relative()
+                .size_full()
+                .group(group.clone())
+                .child(image)
+                .child(
+                    div()
+                        .id("play-overlay")
+                        .absolute()
+                        .inset_0()
+                        .rounded_md()
+                        .bg(black().opacity(0.45))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .opacity(0.)
+                        .group_hover(group, |style| style.opacity(1.))
+                        .child(
+                            div()
+                                .size_8()
+                                .rounded_full()
+                                .bg(cx.theme().primary)
+                                .text_color(cx.theme().primary_foreground)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(if active {
+                                    IconName::Pause
+                                } else {
+                                    IconName::Play
+                                }),
+                        ),
+                ),
+        )
+}
+
 #[derive(Clone, PartialEq)]
 enum Page {
     Home,
@@ -121,7 +190,8 @@ struct ContentRevision {
     search_tab: &'static str,
     artist_tab: &'static str,
     request_generation: u64,
-    play_generation: u64,
+    view_generation: u64,
+    view_loading: bool,
     loading: bool,
     signed_in: bool,
     status: Option<String>,
@@ -141,15 +211,17 @@ fn update_content_list(
             && previous.search_tab == revision.search_tab
             && previous.artist_tab == revision.artist_tab
             && previous.request_generation == revision.request_generation
-            && previous.play_generation == revision.play_generation
+            && previous.view_generation == revision.view_generation
             && previous.signed_in == revision.signed_in
             && rows.starts_with(old_rows)
     });
     if append {
         let old_count = old_rows.len();
-        if previous
-            .is_some_and(|old| old.loading != revision.loading || old.status != revision.status)
-            || (old_count == 0 && !rows.is_empty())
+        if previous.is_some_and(|old| {
+            old.loading != revision.loading
+                || old.view_loading != revision.view_loading
+                || old.status != revision.status
+        }) || (old_count == 0 && !rows.is_empty())
         {
             state.splice(0..1, 1);
         }
@@ -164,6 +236,8 @@ fn update_content_list(
 #[derive(Clone)]
 struct NavigationSnapshot {
     page: Page,
+    viewed_track: Option<Track>,
+    viewed_favorites_generation: Option<u64>,
     library_tab: &'static str,
     search_tab: &'static str,
     artist_tab: &'static str,
@@ -212,7 +286,16 @@ pub struct SoundCumulus {
     following: Vec<User>,
     tracks: Vec<Track>,
     selected: Option<Track>,
+    viewed_track: Option<Track>,
+    viewed_favorites_generation: Option<u64>,
+    viewed_waveform: Vec<u32>,
+    viewed_comments: Vec<Comment>,
+    view_generation: u64,
+    view_loading: bool,
     queue: Vec<Track>,
+    queue_collection: Option<String>,
+    pending_collection: Option<String>,
+    collection_generation: u64,
     queue_favorites_generation: Option<u64>,
     session_history: Vec<Track>,
     queue_index: usize,
@@ -220,6 +303,9 @@ pub struct SoundCumulus {
     playing: bool,
     position: f64,
     player_loading: bool,
+    play_when_ready: bool,
+    stream_ready: bool,
+    pending_seek: Option<u64>,
     play_generation: u64,
     #[cfg(target_os = "macos")]
     player: Player,
@@ -259,6 +345,11 @@ impl SoundCumulus {
         let detail_seek_subscription =
             cx.subscribe_in(&detail_seek_slider, window, |this, _, event, window, cx| {
                 if let SliderEvent::Change(value) = event {
+                    if let Some(track) = this.viewed_track.clone()
+                        && !this.track_is_selected(&track)
+                    {
+                        this.play_from_list(track, cx);
+                    }
                     this.seek_fraction(value.end(), cx);
                     this.seek_slider
                         .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
@@ -281,8 +372,14 @@ impl SoundCumulus {
         let subscription = cx.subscribe_in(&seek_slider, window, |this, _, event, window, cx| {
             if let SliderEvent::Change(value) = event {
                 this.seek_fraction(value.end(), cx);
-                this.detail_seek_slider
-                    .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
+                if this
+                    .viewed_track
+                    .as_ref()
+                    .is_some_and(|track| this.track_is_selected(track))
+                {
+                    this.detail_seek_slider
+                        .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
+                }
             }
         });
         let content_subscription = cx.observe_self(|this, _| this.sync_content_rows());
@@ -321,7 +418,16 @@ impl SoundCumulus {
             following: Vec::new(),
             tracks: Vec::new(),
             selected: None,
+            viewed_track: None,
+            viewed_favorites_generation: None,
+            viewed_waveform: Vec::new(),
+            viewed_comments: Vec::new(),
+            view_generation: 0,
+            view_loading: false,
             queue: Vec::new(),
+            queue_collection: None,
+            pending_collection: None,
+            collection_generation: 0,
             queue_favorites_generation: None,
             session_history: Vec::new(),
             queue_index: 0,
@@ -329,6 +435,9 @@ impl SoundCumulus {
             playing: false,
             position: 0.,
             player_loading: false,
+            play_when_ready: false,
+            stream_ready: false,
+            pending_seek: None,
             play_generation: 0,
             #[cfg(target_os = "macos")]
             player: Player::new(),
@@ -346,7 +455,8 @@ impl SoundCumulus {
             search_tab: self.search_tab,
             artist_tab: self.artist_tab,
             request_generation: self.request_generation,
-            play_generation: self.play_generation,
+            view_generation: self.view_generation,
+            view_loading: self.view_loading,
             loading: self.loading,
             signed_in: self.user.is_some(),
             status: self.status.clone(),
@@ -357,7 +467,7 @@ impl SoundCumulus {
                 self.following.len(),
                 self.search_users.len(),
                 self.search_playlists.len(),
-                self.comments.len(),
+                self.viewed_comments.len(),
             ],
         };
         if self.content_revision.as_ref() == Some(&revision) {
@@ -423,7 +533,7 @@ impl SoundCumulus {
                     rows.extend((0..self.tracks.len()).map(ContentRow::Track));
                 }
             }
-            Page::Track => rows.extend((0..self.comments.len()).map(ContentRow::Comment)),
+            Page::Track => rows.extend((0..self.viewed_comments.len()).map(ContentRow::Comment)),
             Page::Home => {}
         }
         update_content_list(
@@ -439,6 +549,8 @@ impl SoundCumulus {
     fn snapshot(&self, cx: &App) -> NavigationSnapshot {
         NavigationSnapshot {
             page: self.page.clone(),
+            viewed_track: self.viewed_track.clone(),
+            viewed_favorites_generation: self.viewed_favorites_generation,
             library_tab: self.library_tab,
             search_tab: self.search_tab,
             artist_tab: self.artist_tab,
@@ -492,6 +604,12 @@ impl SoundCumulus {
         self.submitted_query = target.query.clone();
         self.search_input
             .update(cx, |input, cx| input.set_value(target.query, window, cx));
+        if self.page == Page::Track
+            && let Some(track) = target.viewed_track
+        {
+            self.viewed_favorites_generation = target.viewed_favorites_generation;
+            self.set_viewed_track(track, cx);
+        }
         self.loading = false;
         self.status = None;
         self.content_scroll.scroll_to(ListOffset::default());
@@ -612,9 +730,18 @@ impl SoundCumulus {
         self.playlists.clear();
         self.tracks.clear();
         self.queue.clear();
+        self.queue_collection = None;
+        self.pending_collection = None;
+        self.collection_generation += 1;
         self.queue_favorites_generation = None;
         self.session_history.clear();
         self.selected = None;
+        self.viewed_track = None;
+        self.viewed_favorites_generation = None;
+        self.viewed_comments.clear();
+        self.viewed_waveform.clear();
+        self.view_generation += 1;
+        self.view_loading = false;
         self.comments.clear();
         self.waveform.clear();
         self.position = 0.;
@@ -622,6 +749,7 @@ impl SoundCumulus {
         self.status = None;
         self.loading = false;
         self.player_loading = false;
+        self.stream_ready = false;
         cx.notify();
     }
     fn load_tracks(
@@ -801,6 +929,48 @@ impl SoundCumulus {
             cx,
         );
     }
+    fn toggle_playlist(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
+        let key = playlist.key();
+        if self.pending_collection.as_deref() == Some(&key) {
+            self.collection_generation += 1;
+            self.pending_collection = None;
+            cx.notify();
+            return;
+        }
+        if self.queue_collection.as_deref() == Some(&key) && self.selected.is_some() {
+            self.toggle_playback(cx);
+            return;
+        }
+        self.collection_generation += 1;
+        let generation = self.collection_generation;
+        self.pending_collection = Some(key.clone());
+        self.status = None;
+        let token = self.token.clone();
+        let task = cx.background_spawn(async move { api::playlist(&token, &key) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.collection_generation != generation {
+                    return;
+                }
+                this.pending_collection = None;
+                match result {
+                    Ok(playlist) if !playlist.tracks.is_empty() => {
+                        this.queue_collection = Some(playlist.key());
+                        this.queue_favorites_generation = None;
+                        this.queue = playlist.tracks;
+                        this.queue_index = 0;
+                        this.play_track(this.queue[0].clone(), cx);
+                    }
+                    Ok(_) => this.status = Some("This playlist has no playable tracks.".into()),
+                    Err(error) => this.status = Some(error),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
     fn open_artist(&mut self, user: User, cx: &mut Context<Self>) {
         self.remember(cx);
         self.page = Page::Artist(user.clone());
@@ -954,14 +1124,24 @@ impl SoundCumulus {
                     .border_b_1()
                     .border_color(cx.theme().border)
                     .child(
-                        artwork_button(
+                        playback_artwork(
                             SharedString::from(format!("collection-image-{}", playlist.key())),
                             url,
-                            format!("Open {}", playlist.title),
+                            &playlist.title,
+                            px(48.),
+                            self.pending_collection
+                                .as_ref()
+                                .is_some_and(|key| *key == playlist.key())
+                                || (self
+                                    .queue_collection
+                                    .as_ref()
+                                    .is_some_and(|key| *key == playlist.key())
+                                    && (self.playing
+                                        || (self.player_loading && self.play_when_ready))),
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_playlist(image_playlist.clone(), cx)
+                            this.toggle_playlist(image_playlist.clone(), cx)
                         })),
                     )
                     .child(
@@ -1069,10 +1249,70 @@ impl SoundCumulus {
     }
     fn open_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.remember(cx);
-        self.queue_favorites_generation =
+        self.viewed_favorites_generation =
             (self.page == Page::Library && self.library_tab == "Favorites" && self.loading)
                 .then_some(self.request_generation);
-        self.queue = self.tracks.clone();
+        self.page = Page::Track;
+        self.content_scroll.scroll_to(ListOffset::default());
+        self.set_viewed_track(track, cx);
+    }
+    fn set_viewed_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.viewed_track = Some(track.clone());
+        self.viewed_waveform.clear();
+        self.viewed_comments.clear();
+        self.view_generation += 1;
+        let generation = self.view_generation;
+        self.view_loading = true;
+        let token = self.token.clone();
+        let task = cx.background_spawn(async move {
+            let waveform = api::waveform(&track).unwrap_or_default();
+            let comments = api::comments(&token, &track.key()).unwrap_or_default();
+            (waveform, comments)
+        });
+        cx.spawn(async move |this, cx| {
+            let (waveform, comments) = task.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.view_generation == generation {
+                    this.viewed_waveform = waveform;
+                    this.viewed_comments = comments;
+                    this.view_loading = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+    fn track_is_selected(&self, track: &Track) -> bool {
+        self.selected
+            .as_ref()
+            .is_some_and(|selected| selected.key() == track.key())
+    }
+    fn track_is_active(&self, track: &Track) -> bool {
+        self.track_is_selected(track)
+            && (self.playing || (self.player_loading && self.play_when_ready))
+    }
+    fn play_from_list(&mut self, track: Track, cx: &mut Context<Self>) {
+        self.collection_generation += 1;
+        self.pending_collection = None;
+        if self.track_is_selected(&track) {
+            self.toggle_playback(cx);
+            return;
+        }
+        self.queue_collection = None;
+        self.queue_favorites_generation =
+            (self.page == Page::Library && self.library_tab == "Favorites" && self.loading)
+                .then_some(self.request_generation)
+                .or_else(|| {
+                    (self.page == Page::Track
+                        && self.viewed_favorites_generation == Some(self.request_generation))
+                    .then_some(self.request_generation)
+                });
+        if self.tracks.iter().any(|item| item.key() == track.key()) {
+            self.queue = self.tracks.clone();
+        } else if !self.queue.iter().any(|item| item.key() == track.key()) {
+            self.queue = vec![track.clone()];
+        }
         self.queue_index = self
             .queue
             .iter()
@@ -1081,11 +1321,18 @@ impl SoundCumulus {
         if self.queue.is_empty() {
             self.queue.push(track.clone());
         }
-        self.page = Page::Track;
-        self.content_scroll.scroll_to(ListOffset::default());
         self.play_track(track, cx);
     }
     fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        if self.page == Page::Track
+            && self
+                .viewed_track
+                .as_ref()
+                .is_some_and(|viewed| self.track_is_selected(viewed))
+            && !self.track_is_selected(&track)
+        {
+            self.set_viewed_track(track.clone(), cx);
+        }
         #[cfg(target_os = "macos")]
         self.player.pause();
         self.selected = Some(track.clone());
@@ -1095,6 +1342,9 @@ impl SoundCumulus {
         self.comment_timeline.reset(0);
         self.playing = false;
         self.player_loading = true;
+        self.play_when_ready = true;
+        self.stream_ready = false;
+        self.pending_seek = None;
         self.status = None;
         self.play_generation += 1;
         let generation = self.play_generation;
@@ -1135,7 +1385,15 @@ impl SoundCumulus {
                     #[cfg(target_os = "macos")]
                     Ok(url) => match this.player.play_url(&url) {
                         Ok(()) => {
-                            this.playing = true;
+                            this.stream_ready = true;
+                            if let Some(timestamp) = this.pending_seek.take() {
+                                this.player.seek(timestamp as f64 / 1000.);
+                                this.position = timestamp as f64 / 1000.;
+                            }
+                            this.playing = this.play_when_ready;
+                            if !this.play_when_ready {
+                                this.player.pause();
+                            }
                             this.session_history
                                 .retain(|track| track.key() != history_track.key());
                             this.session_history.insert(0, history_track.clone());
@@ -1168,13 +1426,30 @@ impl SoundCumulus {
         if let Some(duration) = self.selected.as_ref().and_then(|track| track.duration) {
             let position = f64::from(fraction.clamp(0., 1.)) * duration as f64 / 1000.;
             #[cfg(target_os = "macos")]
-            self.player.seek(position);
+            if !self.player_loading {
+                self.player.seek(position);
+            }
+            if self.player_loading {
+                self.pending_seek = Some((position * 1000.) as u64);
+            }
             self.position = position;
             self.comment_timeline.reset((position * 1000.) as u64);
             cx.notify();
         }
     }
-    fn seek_to_comment(&mut self, timestamp: u64, window: &mut Window, cx: &mut Context<Self>) {
+    fn seek_to_comment(
+        &mut self,
+        timestamp: u64,
+        detail: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if detail
+            && let Some(track) = self.viewed_track.clone()
+            && !self.track_is_selected(&track)
+        {
+            self.play_from_list(track, cx);
+        }
         if let Some(duration) = self
             .selected
             .as_ref()
@@ -1185,8 +1460,14 @@ impl SoundCumulus {
             self.seek_fraction(fraction, cx);
             self.seek_slider
                 .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
-            self.detail_seek_slider
-                .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+            if self
+                .viewed_track
+                .as_ref()
+                .is_some_and(|track| self.track_is_selected(track))
+            {
+                self.detail_seek_slider
+                    .update(cx, |slider, cx| slider.set_value(fraction, window, cx));
+            }
         }
     }
     fn shift_queue(&mut self, forward: bool, cx: &mut Context<Self>) {
@@ -1196,11 +1477,24 @@ impl SoundCumulus {
             self.queue_index.saturating_sub(1)
         };
         if let Some(track) = self.queue.get(index).cloned() {
+            self.collection_generation += 1;
+            self.pending_collection = None;
             self.queue_index = index;
             self.play_track(track, cx);
         }
     }
     fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        if self.player_loading {
+            self.play_when_ready = !self.play_when_ready;
+            cx.notify();
+            return;
+        }
+        if !self.stream_ready
+            && let Some(track) = self.selected.clone()
+        {
+            self.play_track(track, cx);
+            return;
+        }
         #[cfg(target_os = "macos")]
         if self.selected.is_some() && !self.player_loading {
             if self.playing {
@@ -1220,6 +1514,28 @@ impl SoundCumulus {
                     .timer(std::time::Duration::from_millis(100))
                     .await;
                 let alive = this.update_in(cx, |this, window, cx| {
+                    if this
+                        .viewed_track
+                        .as_ref()
+                        .is_some_and(|track| !this.track_is_selected(track))
+                        && this.detail_seek_slider.read(cx).value().end() != 0.
+                    {
+                        this.detail_seek_slider
+                            .update(cx, |slider, cx| slider.set_value(0., window, cx));
+                    }
+                    if !this.playing
+                        && !this.player_loading
+                        && let Some(track) = this.viewed_track.as_ref()
+                        && this.track_is_selected(track)
+                        && let Some(duration) = track.duration.filter(|duration| *duration > 0)
+                    {
+                        let ratio =
+                            (this.position / (duration as f64 / 1000.)).clamp(0., 1.) as f32;
+                        if (this.detail_seek_slider.read(cx).value().end() - ratio).abs() > 0.001 {
+                            this.detail_seek_slider
+                                .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
+                        }
+                    }
                     #[cfg(target_os = "macos")]
                     if this.playing {
                         if this.player.failed() {
@@ -1245,8 +1561,14 @@ impl SoundCumulus {
                             .unwrap_or(0.);
                         this.seek_slider
                             .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
-                        this.detail_seek_slider
-                            .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
+                        if this
+                            .viewed_track
+                            .as_ref()
+                            .is_some_and(|track| this.track_is_selected(track))
+                        {
+                            this.detail_seek_slider
+                                .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
+                        }
                         if let Some(duration) =
                             this.selected.as_ref().and_then(|track| track.duration)
                             && this.position > 1.
@@ -1328,7 +1650,7 @@ impl SoundCumulus {
                                 .child(time(Some(timestamp))),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.seek_to_comment(timestamp, window, cx);
+                            this.seek_to_comment(timestamp, prefix == "detail", window, cx);
                         })),
                 );
         }
@@ -1365,12 +1687,26 @@ impl SoundCumulus {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let max = self.waveform.iter().copied().max().unwrap_or(1).max(1) as f32;
-        let progress = self
-            .selected
-            .as_ref()
+        let track = if detail {
+            self.viewed_track.as_ref()
+        } else {
+            self.selected.as_ref()
+        };
+        let samples = if detail {
+            &self.viewed_waveform
+        } else {
+            &self.waveform
+        };
+        let comments = if detail {
+            &self.viewed_comments
+        } else {
+            &self.comments
+        };
+        let max = samples.iter().copied().max().unwrap_or(1).max(1) as f32;
+        let progress = track
             .and_then(|t| t.duration)
             .filter(|d| *d > 0)
+            .filter(|_| !detail || track.is_some_and(|track| self.track_is_selected(track)))
             .map(|d| self.position / (d as f64 / 1000.))
             .unwrap_or(0.);
         let mut bars = div()
@@ -1380,20 +1716,18 @@ impl SoundCumulus {
             .items_center()
             .gap_0p5()
             .overflow_hidden();
-        let count = self.waveform.len().min(120);
+        let count = samples.len().min(120);
         for bar in 0..count {
-            let start = bar * self.waveform.len() / count;
-            let end = ((bar + 1) * self.waveform.len() / count).max(start + 1);
-            let sample = self.waveform[start..end].iter().copied().max().unwrap_or(0);
+            let start = bar * samples.len() / count;
+            let end = ((bar + 1) * samples.len() / count).max(start + 1);
+            let sample = samples[start..end].iter().copied().max().unwrap_or(0);
             let fraction = bar as f64 / count.max(1) as f64;
             let size = ((sample as f32 / max).powf(1.5) * height).max(2.);
-            let marker = self
-                .selected
-                .as_ref()
+            let marker = track
                 .and_then(|track| track.duration)
                 .filter(|duration| *duration > 0)
                 .is_some_and(|duration| {
-                    self.comments
+                    comments
                         .iter()
                         .filter_map(|comment| comment.timestamp)
                         .any(|time| {
@@ -1450,12 +1784,12 @@ impl SoundCumulus {
                     .h(px(height))
                     .accessibility_label("Seek in track")
                     .track_focus(focus)
-                    .disabled(self.selected.is_none())
+                    .disabled(track.is_none())
                     .child(
                         SliderTrack::new(state)
                             .relative()
                             .size_full()
-                            .disabled(self.selected.is_none())
+                            .disabled(track.is_none())
                             .child(
                                 SliderIndicator::new(state)
                                     .absolute()
@@ -1469,7 +1803,7 @@ impl SoundCumulus {
                                     .top(relative(0.5))
                                     .size_1()
                                     .opacity(0.)
-                                    .disabled(self.selected.is_none()),
+                                    .disabled(track.is_none()),
                             ),
                     ),
             )
@@ -1653,17 +1987,19 @@ impl SoundCumulus {
                     .border_color(cx.theme().border)
                     .child({
                         let image_track = track.clone();
-                        artwork_button(
+                        playback_artwork(
                             SharedString::from(format!("track-image-{}", track.key())),
                             track
                                 .artwork_url
                                 .as_deref()
                                 .or(track.user.avatar_url.as_deref()),
-                            format!("Play {}", track.title),
+                            &track.title,
+                            px(48.),
+                            self.track_is_active(track),
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_track(image_track.clone(), cx)
+                            this.play_from_list(image_track.clone(), cx)
                         }))
                     })
                     .child(
@@ -1727,6 +2063,8 @@ impl SoundCumulus {
                             .selected(index == this.queue_index)
                             .on_click(cx.listener(
                                 move |this, _, _, cx| {
+                                    this.collection_generation += 1;
+                                    this.pending_collection = None;
                                     this.queue_index = index;
                                     this.play_track(track.clone(), cx);
                                 },
@@ -1836,9 +2174,16 @@ impl SoundCumulus {
                     .ghost()
                     .label("Details")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        if this.selected.is_some() {
-                            if this.page != Page::Track {
+                        if let Some(track) = this.selected.clone() {
+                            if this.page != Page::Track
+                                || this
+                                    .viewed_track
+                                    .as_ref()
+                                    .is_none_or(|viewed| viewed.key() != track.key())
+                            {
                                 this.remember(cx);
+                                this.viewed_favorites_generation = this.queue_favorites_generation;
+                                this.set_viewed_track(track, cx);
                             }
                             this.page = Page::Track;
                             this.content_scroll.scroll_to(ListOffset::default());
@@ -1994,7 +2339,7 @@ impl SoundCumulus {
                 .py_3()
                 .border_b_1()
                 .border_color(cx.theme().border)
-                .child(self.comment_row(&self.comments[ix], ix, "detail", cx))
+                .child(self.comment_row(&self.viewed_comments[ix], ix, "detail", cx))
                 .into_any_element(),
         };
         div().w_full().px_8().child(item).into_any_element()
@@ -2228,30 +2573,24 @@ impl SoundCumulus {
                 content = content.child(tabs);
             }
             Page::Track => {
-                if let Some(track) = &self.selected {
+                if let Some(track) = &self.viewed_track {
                     let artist = track.user.clone();
+                    let artwork_track = track.clone();
                     let permalink = track.permalink_url.clone();
-                    let artwork = match track
-                        .artwork_url
-                        .as_ref()
-                        .or(track.user.avatar_url.as_ref())
-                    {
-                        Some(url) => img(SharedString::from(url.clone()))
-                            .size_40()
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .into_any_element(),
-                        None => div()
-                            .size_40()
-                            .flex_shrink_0()
-                            .rounded_md()
-                            .bg(cx.theme().muted)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child("♫")
-                            .into_any_element(),
-                    };
+                    let artwork = playback_artwork(
+                        "detail-artwork",
+                        track
+                            .artwork_url
+                            .as_deref()
+                            .or(track.user.avatar_url.as_deref()),
+                        &track.title,
+                        px(160.),
+                        self.track_is_active(track),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_from_list(artwork_track.clone(), cx);
+                    }));
                     let stats = format!(
                         "{} plays  ·  {} likes  ·  {} reposts  ·  {} comments  ·  {}",
                         count(track.playback_count),
@@ -2305,7 +2644,11 @@ impl SoundCumulus {
                                 .justify_between()
                                 .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(time(Some((self.position * 1000.) as u64)))
+                                .child(time(Some(if self.track_is_selected(track) {
+                                    (self.position * 1000.) as u64
+                                } else {
+                                    0
+                                })))
                                 .child(time(track.duration)),
                         )
                         .when_some(permalink, |content, url| {
@@ -2328,12 +2671,15 @@ impl SoundCumulus {
                     }
                     content =
                         content.child(div().pt_4().text_xl().font_semibold().child("Comments"));
-                    if self.comments.is_empty() {
-                        content = content.child(
-                            div()
-                                .text_color(cx.theme().muted_foreground)
-                                .child("No comments to show"),
-                        );
+                    if self.viewed_comments.is_empty() {
+                        content =
+                            content.child(div().text_color(cx.theme().muted_foreground).child(
+                                if self.view_loading {
+                                    "Loading comments…"
+                                } else {
+                                    "No comments to show"
+                                },
+                            ));
                     }
                 }
             }
@@ -2403,7 +2749,8 @@ mod tests {
             search_tab: "Tracks",
             artist_tab: "All",
             request_generation: 4,
-            play_generation: 0,
+            view_generation: 0,
+            view_loading: false,
             loading: true,
             signed_in: true,
             status: None,
