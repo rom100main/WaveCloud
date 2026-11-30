@@ -2163,28 +2163,41 @@ impl SoundCumulus {
                     .child(div().text_3xl().font_bold().child(self.title.clone()));
             }
             Page::Artist(user) => {
-                content = content
-                    .when_some(user.avatar_url.clone(), |content, url| {
-                        content.child(
-                            img(SharedString::from(url))
-                                .size_24()
-                                .flex_shrink_0()
-                                .rounded_full(),
-                        )
-                    })
-                    .child(
+                let avatar = match &user.avatar_url {
+                    Some(url) => img(SharedString::from(url.clone()))
+                        .size_24()
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .into_any_element(),
+                    None => div()
+                        .size_24()
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(cx.theme().muted)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(IconName::UserRound)
+                        .into_any_element(),
+                };
+                content = content.child(
+                    div().flex().items_start().gap_5().child(avatar).child(
                         div()
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .child("ARTIST"),
-                    )
-                    .child(div().text_3xl().font_bold().child(user.username.clone()))
-                    .child(div().text_color(cx.theme().muted_foreground).child(format!(
-                        "{} followers  ·  {} following  ·  {} tracks",
-                        count(user.followers_count),
-                        count(user.followings_count),
-                        count(user.track_count)
-                    )));
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_24()
+                            .flex()
+                            .flex_col()
+                            .child(div().text_3xl().font_bold().child(user.username.clone()))
+                            .child(div().flex_1())
+                            .child(div().text_color(cx.theme().muted_foreground).child(format!(
+                                "{} followers  ·  {} following  ·  {} tracks",
+                                count(user.followers_count),
+                                count(user.followings_count),
+                                count(user.track_count)
+                            ))),
+                    ),
+                );
                 let mut tabs = div()
                     .flex()
                     .gap_2()
@@ -2257,7 +2270,13 @@ impl SoundCumulus {
                                     .flex()
                                     .flex_col()
                                     .gap_2()
-                                    .child(div().text_3xl().font_bold().child(track.title.clone()))
+                                    .child(
+                                        div()
+                                            .px_2p5()
+                                            .text_3xl()
+                                            .font_bold()
+                                            .child(track.title.clone()),
+                                    )
                                     .child(
                                         muted_left_button(
                                             "track-artist",
