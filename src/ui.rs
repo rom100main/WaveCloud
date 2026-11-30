@@ -34,6 +34,7 @@ actions!(
         NavigateBack,
         NavigateForward,
         FocusSidebar,
+        FocusContent,
         FocusQueue
     ]
 );
@@ -71,8 +72,10 @@ pub fn init_shortcuts(cx: &mut App) {
         KeyBinding::new("alt-right", NavigateForward, search),
         KeyBinding::new("cmd-1", FocusSidebar, app),
         KeyBinding::new("ctrl-1", FocusSidebar, app),
-        KeyBinding::new("cmd-2", FocusQueue, app),
-        KeyBinding::new("ctrl-2", FocusQueue, app),
+        KeyBinding::new("cmd-2", FocusContent, app),
+        KeyBinding::new("ctrl-2", FocusContent, app),
+        KeyBinding::new("cmd-3", FocusQueue, app),
+        KeyBinding::new("ctrl-3", FocusQueue, app),
     ]);
 }
 
@@ -2453,34 +2456,27 @@ impl SoundCumulus {
                 range
                     .map(|index| {
                         let track = this.queue[index].clone();
-                        div()
-                            .pb_1()
-                            .rounded_md()
-                            .when(
-                                this.keyboard_region == KeyboardRegion::Queue
-                                    && this.queue_cursor == Some(index),
-                                |row| {
-                                    row.bg(cx.theme().muted)
-                                        .border_1()
-                                        .border_color(cx.theme().ring)
+                        let focused = this.keyboard_region == KeyboardRegion::Queue
+                            && this.queue_cursor == Some(index);
+                        div().pb_1().child(
+                            left_button(
+                                SharedString::from(format!("queue-{}", track.key())),
+                                track.title.clone(),
+                            )
+                            .selected(index == this.queue_index || focused)
+                            .when(focused, |button| {
+                                button.border_1().border_color(cx.theme().ring)
+                            })
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.collection_generation += 1;
+                                    this.pending_collection = None;
+                                    this.queue_index = index;
+                                    this.play_order.reset(this.queue.len(), index);
+                                    this.play_track(track.clone(), cx);
                                 },
-                            )
-                            .child(
-                                left_button(
-                                    SharedString::from(format!("queue-{}", track.key())),
-                                    track.title.clone(),
-                                )
-                                .selected(index == this.queue_index)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.collection_generation += 1;
-                                        this.pending_collection = None;
-                                        this.queue_index = index;
-                                        this.play_order.reset(this.queue.len(), index);
-                                        this.play_track(track.clone(), cx);
-                                    },
-                                )),
-                            )
+                            )),
+                        )
                     })
                     .collect::<Vec<_>>()
             }),
@@ -3221,6 +3217,19 @@ impl Render for SoundCumulus {
                         .unwrap_or(0)
                         .min(3 + this.playlists.len()),
                 );
+                this.keyboard_focus.focus(window, cx);
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &FocusContent, window, cx| {
+                this.keyboard_region = KeyboardRegion::Content;
+                if this.page != Page::Track && !this.content_rows.is_empty() {
+                    let index = this
+                        .content_cursor
+                        .unwrap_or(0)
+                        .min(this.content_rows.len() - 1);
+                    this.content_cursor = Some(index);
+                    this.content_scroll.scroll_to_reveal_item(index + 1);
+                }
                 this.keyboard_focus.focus(window, cx);
                 cx.notify();
             }))
