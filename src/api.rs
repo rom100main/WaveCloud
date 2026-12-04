@@ -431,48 +431,34 @@ pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
     }
     Ok(())
 }
-fn transcoding_priority(transcoding: &Transcoding) -> Option<u8> {
-    let protocol = transcoding.format.protocol.as_str();
-    let mime = transcoding.format.mime_type.to_ascii_lowercase();
-    let hq = transcoding.quality == "hq";
-    if protocol == "progressive" {
-        return Some(u8::from(!hq));
-    }
-    if protocol != "hls" {
-        return None;
-    }
-    if mime.contains("mp4") || mime.contains("aac") {
-        Some(if hq { 2 } else { 3 })
-    } else if mime.contains("mpeg") || mime.contains("mp3") {
-        Some(if hq { 4 } else { 5 })
-    } else if mime.contains("ogg") && !mime.contains("opus") {
-        Some(6)
-    } else {
-        Some(7)
+fn transcoding_priority(t: &Transcoding) -> Option<u8> {
+    let hq = t.quality == "hq";
+    let mime = t.format.mime_type.to_ascii_lowercase();
+    match t.format.protocol.as_str() {
+        "progressive" => Some(u8::from(!hq)),
+        "hls" if mime.contains("mp4") || mime.contains("aac") => Some(if hq { 2 } else { 3 }),
+        "hls" if mime.contains("mpeg") || mime.contains("mp3") => Some(if hq { 4 } else { 5 }),
+        "hls" if mime.contains("ogg") && !mime.contains("opus") => Some(6),
+        "hls" => Some(7),
+        _ => None,
     }
 }
 
-pub fn stream_candidates(track: &Track) -> Result<Vec<Transcoding>, String> {
+pub fn stream_candidates(track: &Track) -> Result<Vec<&Transcoding>, String> {
     let media = track
         .media
         .as_ref()
         .ok_or("This track has no playable stream.")?;
-    let mut candidates: Vec<(u8, usize, &Transcoding)> = media
+    let mut ranked: Vec<_> = media
         .transcodings
         .iter()
-        .enumerate()
-        .filter_map(|(index, transcoding)| {
-            transcoding_priority(transcoding).map(|priority| (priority, index, transcoding))
-        })
+        .filter_map(|t| transcoding_priority(t).map(|p| (p, t)))
         .collect();
-    if candidates.is_empty() {
+    if ranked.is_empty() {
         return Err("This track has no supported stream.".into());
     }
-    candidates.sort_by_key(|(priority, index, _)| (*priority, *index));
-    Ok(candidates
-        .into_iter()
-        .map(|(_, _, transcoding)| transcoding.clone())
-        .collect())
+    ranked.sort_by_key(|(p, _)| *p);
+    Ok(ranked.into_iter().map(|(_, t)| t).collect())
 }
 
 pub fn resolve_transcoding(
@@ -658,56 +644,31 @@ mod tests {
     }
 
     #[test]
-    fn transcodings_prefer_progressive_then_aac_hls_before_legacy_mp3_hls() {
+    fn transcodings_prefer_progressive_then_aac_hls() {
         let parsed: Result<Track, _> = serde_json::from_str(
-            r#"{
-                "urn": "soundcloud:tracks:99",
-                "title": "Demo",
-                "track_authorization": "auth-token",
-                "user": { "urn": "soundcloud:users:1", "username": "Artist" },
-                "media": {
-                    "transcodings": [
-                        {
-                            "url": "https://api-v2.soundcloud.com/media/hls-mp3",
-                            "quality": "sq",
-                            "format": { "protocol": "hls", "mime_type": "audio/mpeg" }
-                        },
-                        {
-                            "url": "https://api-v2.soundcloud.com/media/hls-opus",
-                            "quality": "sq",
-                            "format": { "protocol": "hls", "mime_type": "audio/ogg; codecs=\"opus\"" }
-                        },
-                        {
-                            "url": "https://api-v2.soundcloud.com/media/hls-aac",
-                            "quality": "sq",
-                            "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
-                        },
-                        {
-                            "url": "https://api-v2.soundcloud.com/media/prog",
-                            "quality": "sq",
-                            "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
-                        }
-                    ]
-                }
-            }"#,
+            r#"{"urn":"soundcloud:tracks:99","title":"Demo","track_authorization":"auth-token",
+                "user":{"urn":"soundcloud:users:1","username":"Artist"},
+                "media":{"transcodings":[
+                    {"url":"https://api-v2.soundcloud.com/media/hls-mp3","quality":"sq","format":{"protocol":"hls","mime_type":"audio/mpeg"}},
+                    {"url":"https://api-v2.soundcloud.com/media/hls-opus","quality":"sq","format":{"protocol":"hls","mime_type":"audio/ogg; codecs=\"opus\""}},
+                    {"url":"https://api-v2.soundcloud.com/media/hls-aac","quality":"sq","format":{"protocol":"hls","mime_type":"audio/mp4; codecs=\"mp4a.40.2\""}},
+                    {"url":"https://api-v2.soundcloud.com/media/prog","quality":"sq","format":{"protocol":"progressive","mime_type":"audio/mpeg"}}
+                ]}}"#,
         );
         assert!(parsed.is_ok());
         if let Ok(track) = parsed {
             assert_eq!(track.authorization.as_deref(), Some("auth-token"));
-            let ordered = stream_candidates(&track);
-            assert!(ordered.is_ok());
-            if let Ok(candidates) = ordered {
-                let urls: Vec<&str> = candidates.iter().map(|c| c.url.as_str()).collect();
-                assert_eq!(
-                    urls,
-                    vec![
-                        "https://api-v2.soundcloud.com/media/prog",
-                        "https://api-v2.soundcloud.com/media/hls-aac",
-                        "https://api-v2.soundcloud.com/media/hls-mp3",
-                        "https://api-v2.soundcloud.com/media/hls-opus",
-                    ]
-                );
-            }
+            let urls: Vec<&str> = stream_candidates(&track)
+                .map_or_default(|list| list.into_iter().map(|c| c.url.as_str()).collect());
+            assert_eq!(
+                urls,
+                [
+                    "https://api-v2.soundcloud.com/media/prog",
+                    "https://api-v2.soundcloud.com/media/hls-aac",
+                    "https://api-v2.soundcloud.com/media/hls-mp3",
+                    "https://api-v2.soundcloud.com/media/hls-opus",
+                ]
+            );
         }
     }
 }

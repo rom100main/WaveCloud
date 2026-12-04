@@ -6,21 +6,20 @@ use std::time::Duration;
 
 use crate::api::{self, AudioStream, Track};
 
-const INITIAL_PREBUFFER_BYTES: usize = 64 * 1024;
-const STREAM_CHUNK_BYTES: usize = 32 * 1024;
+const PREBUFFER_BYTES: usize = 64 * 1024;
+const CHUNK_BYTES: usize = 32 * 1024;
 
 struct BufferState {
     bytes: Vec<u8>,
     total_len: Option<u64>,
     eof: bool,
-    failed: bool,
-    cancelled: bool,
 }
 
 struct SharedBuffer {
     state: Mutex<BufferState>,
     changed: Condvar,
-    failed_flag: Arc<AtomicBool>,
+    failed: AtomicBool,
+    cancelled: AtomicBool,
 }
 
 impl SharedBuffer {
@@ -30,75 +29,56 @@ impl SharedBuffer {
                 bytes: Vec::new(),
                 total_len,
                 eof: false,
-                failed: false,
-                cancelled: false,
             }),
             changed: Condvar::new(),
-            failed_flag: Arc::new(AtomicBool::new(false)),
+            failed: AtomicBool::new(false),
+            cancelled: AtomicBool::new(false),
         })
     }
 
     fn push(&self, chunk: &[u8]) -> bool {
+        if self.cancelled.load(Ordering::Relaxed) {
+            return false;
+        }
         let Ok(mut state) = self.state.lock() else {
             return false;
         };
-        if state.cancelled {
-            return false;
-        }
         state.bytes.extend_from_slice(chunk);
         self.changed.notify_all();
         true
     }
 
-    fn mark_eof(&self) {
+    fn finish(&self, failed: bool) {
+        if failed {
+            self.failed.store(true, Ordering::Relaxed);
+        }
         if let Ok(mut state) = self.state.lock() {
-            state.total_len = u64::try_from(state.bytes.len()).ok();
+            if !failed {
+                state.total_len = u64::try_from(state.bytes.len()).ok();
+            }
             state.eof = true;
             self.changed.notify_all();
         }
     }
 
-    fn mark_failed(&self) {
-        self.failed_flag.store(true, Ordering::Relaxed);
-        if let Ok(mut state) = self.state.lock() {
-            state.failed = true;
-            self.changed.notify_all();
-        }
-    }
-
     fn cancel(&self) {
-        if let Ok(mut state) = self.state.lock() {
-            state.cancelled = true;
-            self.changed.notify_all();
-        }
-    }
-
-    fn is_cancelled(&self) -> bool {
-        self.state.lock().map_or(true, |state| state.cancelled)
+        self.cancelled.store(true, Ordering::Relaxed);
+        self.changed.notify_all();
     }
 
     fn final_len(&self) -> Option<u64> {
-        let state = self.state.lock().ok()?;
-        state.eof.then(|| state.total_len).flatten()
-    }
-
-    fn failed_flag(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.failed_flag)
+        (!self.failed.load(Ordering::Relaxed))
+            .then(|| {
+                let state = self.state.lock().ok()?;
+                state.eof.then_some(state.total_len).flatten()
+            })
+            .flatten()
     }
 }
 
 pub struct StreamingReader {
     buffer: Arc<SharedBuffer>,
-    position: u64,
-}
-
-impl StreamingReader {
-    const fn new(buffer: Arc<SharedBuffer>) -> Self {
-        Self {
-            buffer,
-            position: 0,
-        }
-    }
+    pos: u64,
 }
 
 impl Read for StreamingReader {
@@ -112,10 +92,10 @@ impl Read for StreamingReader {
             .lock()
             .map_err(|_| io::Error::other("audio buffer lock poisoned"))?;
         loop {
-            if state.cancelled {
+            if self.buffer.cancelled.load(Ordering::Relaxed) {
                 return Ok(0);
             }
-            let offset = usize::try_from(self.position)
+            let offset = usize::try_from(self.pos)
                 .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "seek offset overflow"))?;
             if let Some(available) = state.bytes.get(offset..)
                 && !available.is_empty()
@@ -123,19 +103,18 @@ impl Read for StreamingReader {
                 let count = available.len().min(output.len());
                 if let (Some(src), Some(dst)) = (available.get(..count), output.get_mut(..count)) {
                     dst.copy_from_slice(src);
-                    let advance = u64::try_from(count).unwrap_or(0);
-                    self.position = self.position.saturating_add(advance);
+                    self.pos = self.pos.saturating_add(u64::try_from(count).unwrap_or(0));
                     return Ok(count);
                 }
             }
-            if state.eof {
-                return Ok(0);
-            }
-            if state.failed {
+            if self.buffer.failed.load(Ordering::Relaxed) {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "audio stream download failed",
                 ));
+            }
+            if state.eof {
+                return Ok(0);
             }
             state = self
                 .buffer
@@ -149,259 +128,75 @@ impl Read for StreamingReader {
 impl Seek for StreamingReader {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let target = match pos {
-            SeekFrom::Start(offset) => offset,
-            SeekFrom::Current(delta) => apply_signed_offset(self.position, delta)?,
+            SeekFrom::Start(offset) => Some(offset),
+            SeekFrom::Current(delta) => self.pos.checked_add_signed(delta),
             SeekFrom::End(delta) => {
-                let end = {
-                    let mut state = self
-                        .buffer
-                        .state
-                        .lock()
-                        .map_err(|_| io::Error::other("audio buffer lock poisoned"))?;
-                    loop {
-                        if let Some(total) = state.total_len {
-                            break total;
-                        }
-                        if state.eof || state.failed || state.cancelled {
-                            break u64::try_from(state.bytes.len()).unwrap_or(u64::MAX);
-                        }
-                        state = self
-                            .buffer
-                            .changed
-                            .wait(state)
-                            .map_err(|_| io::Error::other("audio buffer lock poisoned"))?;
-                    }
-                };
-                apply_signed_offset(end, delta)?
+                let end = self
+                    .buffer
+                    .state
+                    .lock()
+                    .map_err(|_| io::Error::other("audio buffer lock poisoned"))?
+                    .total_len
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::Unsupported, "unknown stream length")
+                    })?;
+                end.checked_add_signed(delta)
             }
-        };
-        self.position = target;
-        Ok(self.position)
-    }
-}
-
-fn apply_signed_offset(base: u64, delta: i64) -> io::Result<u64> {
-    if delta >= 0 {
-        base.checked_add(delta.unsigned_abs())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "seek overflow"))
-    } else {
-        base.checked_sub(delta.unsigned_abs())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "negative seek offset"))
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ByteRange {
-    start: u64,
-    end_inclusive: u64,
-}
-
-impl ByteRange {
-    const fn next_offset(self) -> u64 {
-        self.end_inclusive.saturating_add(1)
-    }
-
-    fn header_value(self) -> String {
-        format!("bytes={}-{}", self.start, self.end_inclusive)
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct SegmentRequest {
-    url: String,
-    fallback_query: Option<String>,
-    range: Option<ByteRange>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-enum ParsedPlaylist {
-    Master(Vec<SegmentRequest>),
-    Media {
-        init_segment: Option<SegmentRequest>,
-        segments: Vec<SegmentRequest>,
-    },
-}
-
-fn parse_byterange(spec: &str, default_offset: u64) -> Option<ByteRange> {
-    let trimmed = spec.trim().trim_matches('"');
-    let (length_str, offset) = match trimmed.split_once('@') {
-        Some((len, off)) => (len, off.parse::<u64>().ok()?),
-        None => (trimmed, default_offset),
-    };
-    let length = length_str.parse::<u64>().ok()?;
-    let end_inclusive = offset.checked_add(length.checked_sub(1)?)?;
-    Some(ByteRange {
-        start: offset,
-        end_inclusive,
-    })
-}
-
-fn parse_quoted_attribute<'a>(attributes: &'a str, key: &str) -> Option<&'a str> {
-    let needle = format!("{key}=\"");
-    let rest = attributes.split(&needle).nth(1)?;
-    rest.split('"').next()
-}
-
-fn resolve_segment_request(
-    base: &reqwest::Url,
-    reference: &str,
-    range: Option<ByteRange>,
-) -> Option<SegmentRequest> {
-    let trimmed = reference.trim();
-    let is_relative_without_query = !trimmed.contains("://") && !trimmed.contains('?');
-    let resolved = base.join(trimmed).ok()?;
-    if resolved.scheme() != "https" {
-        return None;
-    }
-    let fallback_query = is_relative_without_query
-        .then(|| base.query().map(str::to_owned))
-        .flatten();
-    Some(SegmentRequest {
-        url: resolved.to_string(),
-        fallback_query,
-        range,
-    })
-}
-
-fn parse_m3u8(base_url: &str, body: &str) -> Result<ParsedPlaylist, String> {
-    let base = reqwest::Url::parse(base_url).map_err(|_| "Invalid audio playlist URL.")?;
-    let mut init_segment = None;
-    let mut variants = Vec::new();
-    let mut segments = Vec::new();
-    let mut next_is_variant = false;
-    let mut next_range = None;
-    let mut rolling_offset = 0_u64;
-
-    for raw_line in body.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() {
-            continue;
         }
-        if line.starts_with("#EXT-X-STREAM-INF") {
-            next_is_variant = true;
-            continue;
-        }
-        if let Some(attributes) = line.strip_prefix("#EXT-X-MAP:") {
-            if let Some(uri) = parse_quoted_attribute(attributes, "URI") {
-                let range = parse_quoted_attribute(attributes, "BYTERANGE")
-                    .and_then(|spec| parse_byterange(spec, 0));
-                if let Some(resolved) = resolve_segment_request(&base, uri, range) {
-                    init_segment = Some(resolved);
-                }
-            }
-            continue;
-        }
-        if let Some(spec) = line.strip_prefix("#EXT-X-BYTERANGE:") {
-            next_range = parse_byterange(spec, rolling_offset);
-            if let Some(range) = next_range {
-                rolling_offset = range.next_offset();
-            }
-            continue;
-        }
-        if line.starts_with('#') {
-            continue;
-        }
-        let range = next_range.take();
-        let Some(resolved) = resolve_segment_request(&base, line, range) else {
-            return Err("Invalid audio segment URL.".into());
-        };
-        if next_is_variant {
-            variants.push(resolved);
-            next_is_variant = false;
-        } else {
-            segments.push(resolved);
-        }
-    }
-
-    if variants.is_empty() {
-        Ok(ParsedPlaylist::Media {
-            init_segment,
-            segments,
-        })
-    } else {
-        Ok(ParsedPlaylist::Master(variants))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid seek offset"))?;
+        self.pos = target;
+        Ok(target)
     }
 }
 
-fn http_client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|error| format!("Couldn’t initialize audio client: {error}"))
-}
-
-fn send_get(
+fn fetch(
     client: &reqwest::blocking::Client,
     url: &str,
-    range: Option<ByteRange>,
 ) -> Result<reqwest::blocking::Response, String> {
-    let mut request = client.get(url);
-    if let Some(range) = range {
-        request = request.header(reqwest::header::RANGE, range.header_value());
-    }
-    request
+    let response = client
+        .get(url)
         .send()
-        .map_err(|error| format!("Couldn’t load audio: {}", error.without_url()))
-}
-
-fn fetch_segment_with_url(
-    client: &reqwest::blocking::Client,
-    segment: &SegmentRequest,
-) -> Result<(String, Vec<u8>), String> {
-    let mut response = send_get(client, &segment.url, segment.range)?;
-    if matches!(response.status().as_u16(), 403 | 404)
-        && let Some(query) = &segment.fallback_query
-        && let Ok(mut fallback_url) = reqwest::Url::parse(&segment.url)
-    {
-        fallback_url.set_query(Some(query));
-        response = send_get(client, fallback_url.as_str(), segment.range)?;
-    }
+        .map_err(|error| format!("Couldn’t load audio: {}", error.without_url()))?;
     if !response.status().is_success() {
         return Err(format!(
             "SoundCloud couldn’t play this track ({})",
             response.status()
         ));
     }
-    let final_url = response.url().as_str().to_owned();
-    let bytes = response
-        .bytes()
-        .map(|bytes| bytes.to_vec())
-        .map_err(|_| "Couldn’t read audio data.".to_owned())?;
-    Ok((final_url, bytes))
+    Ok(response)
 }
 
-fn fetch_segment(
-    client: &reqwest::blocking::Client,
-    segment: &SegmentRequest,
-) -> Result<Vec<u8>, String> {
-    fetch_segment_with_url(client, segment).map(|(_, bytes)| bytes)
-}
-
-fn is_hls_stream(stream: &AudioStream) -> bool {
-    stream.protocol == "hls"
-        || reqwest::Url::parse(&stream.url).is_ok_and(|url| {
-            url.path()
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("m3u8"))
-        })
-}
-
-fn base_mime_type(mime_type: &str) -> Option<&str> {
-    let base = mime_type.split(';').next()?.trim();
-    (!base.is_empty()).then_some(base)
-}
-
-fn extension_hint(mime_type: &str) -> Option<&'static str> {
-    let lower = mime_type.to_ascii_lowercase();
-    if lower.contains("mpeg") || lower.contains("mp3") {
-        Some("mp3")
-    } else if lower.contains("mp4") || lower.contains("aac") {
-        Some("mp4")
-    } else if lower.contains("ogg") {
-        Some("ogg")
-    } else {
-        None
+fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), String> {
+    let base = reqwest::Url::parse(base_url).map_err(|_| "Invalid audio playlist URL.")?;
+    let mut is_master = false;
+    let mut urls = Vec::new();
+    for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let target = if let Some(rest) = line.strip_prefix("#EXT-X-MAP:") {
+            let Some(uri) = rest
+                .split("URI=\"")
+                .nth(1)
+                .and_then(|s| s.split('"').next())
+            else {
+                continue;
+            };
+            uri
+        } else if line.starts_with("#EXT-X-STREAM-INF") {
+            is_master = true;
+            continue;
+        } else if line.starts_with('#') {
+            continue;
+        } else {
+            line
+        };
+        let url = base
+            .join(target)
+            .map_err(|_| "Invalid audio segment URL.")?;
+        if url.scheme() != "https" {
+            return Err("Invalid audio segment URL.".into());
+        }
+        urls.push(url.into());
     }
+    Ok((is_master, urls))
 }
 
 fn build_decoder(
@@ -409,82 +204,57 @@ fn build_decoder(
     byte_len: Option<u64>,
     mime_type: &str,
 ) -> Result<rodio::Decoder<StreamingReader>, String> {
-    let mut builder = rodio::Decoder::builder().with_data(StreamingReader::new(buffer));
+    let mut builder = rodio::Decoder::builder().with_data(StreamingReader { buffer, pos: 0 });
     if let Some(len) = byte_len {
         builder = builder.with_byte_len(len);
-    } else {
-        // `symphonia-format-isomp4` requires a known byte length whenever `is_seekable` is true;
-        // keep streaming HLS non-seekable until all segments finish buffering.
-        builder = builder.with_seekable(false);
     }
-    if let Some(base_mime) = base_mime_type(mime_type) {
-        builder = builder.with_mime_type(base_mime);
-    }
-    if let Some(hint) = extension_hint(mime_type) {
-        builder = builder.with_hint(hint);
+    if let Some(mime) = mime_type
+        .split(';')
+        .next()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        builder = builder.with_mime_type(mime);
     }
     builder
         .build()
         .map_err(|error| format!("SoundCloud audio format isn’t supported ({error})."))
 }
 
-fn prepare_progressive(
-    client: &reqwest::blocking::Client,
-    stream: &AudioStream,
+fn start_stream(
+    total_len: Option<u64>,
+    mime_type: &str,
+    mut next_chunk: impl FnMut() -> Result<Option<Vec<u8>>, String> + Send + 'static,
 ) -> Result<PreparedStream, String> {
-    let mut response = send_get(client, &stream.url, None)?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "SoundCloud couldn’t play this track ({})",
-            response.status()
-        ));
-    }
-    let total_len = response.content_length();
     let buffer = SharedBuffer::new(total_len);
-    let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
     let mut prebuffered = 0_usize;
-    let mut reached_eof = false;
-
-    while prebuffered < INITIAL_PREBUFFER_BYTES {
-        let read = response
-            .read(&mut chunk)
-            .map_err(|_| "Couldn’t read audio stream.".to_owned())?;
-        if read == 0 {
-            reached_eof = true;
+    let mut eof = false;
+    while prebuffered < PREBUFFER_BYTES {
+        if let Some(chunk) = next_chunk()? {
+            prebuffered = prebuffered.saturating_add(chunk.len());
+            let _ = buffer.push(&chunk);
+        } else {
+            eof = true;
             break;
         }
-        if let Some(slice) = chunk.get(..read) {
-            let _ = buffer.push(slice);
-        }
-        prebuffered = prebuffered.saturating_add(read);
     }
-
-    if reached_eof {
-        buffer.mark_eof();
+    if eof {
+        buffer.finish(false);
     } else {
-        let worker_buffer = Arc::clone(&buffer);
+        let worker = Arc::clone(&buffer);
         let _ = std::thread::Builder::new()
             .name("soundcumulus-audio".into())
             .spawn(move || {
-                let mut chunk = vec![0_u8; STREAM_CHUNK_BYTES];
-                loop {
-                    if worker_buffer.is_cancelled() {
-                        return;
-                    }
-                    match response.read(&mut chunk) {
-                        Ok(0) => {
-                            worker_buffer.mark_eof();
+                while !worker.cancelled.load(Ordering::Relaxed) {
+                    match next_chunk() {
+                        Ok(Some(chunk)) if worker.push(&chunk) => {}
+                        Ok(Some(_)) => return,
+                        Ok(None) => {
+                            worker.finish(false);
                             return;
                         }
-                        Ok(read) => {
-                            if let Some(slice) = chunk.get(..read)
-                                && !worker_buffer.push(slice)
-                            {
-                                return;
-                            }
-                        }
                         Err(_) => {
-                            worker_buffer.mark_failed();
+                            worker.finish(true);
                             return;
                         }
                     }
@@ -493,7 +263,7 @@ fn prepare_progressive(
     }
 
     let known_len = total_len.or_else(|| buffer.final_len());
-    let decoder = match build_decoder(Arc::clone(&buffer), known_len, &stream.mime_type) {
+    let decoder = match build_decoder(Arc::clone(&buffer), known_len, mime_type) {
         Ok(decoder) => decoder,
         Err(error) => {
             buffer.cancel();
@@ -503,100 +273,69 @@ fn prepare_progressive(
     Ok(PreparedStream {
         decoder,
         buffer,
-        mime_type: stream.mime_type.clone(),
+        mime_type: mime_type.to_owned(),
     })
 }
 
-fn resolve_media_playlist(
+fn fetch_m3u8(
     client: &reqwest::blocking::Client,
-    playlist_url: &str,
-) -> Result<(Option<SegmentRequest>, Vec<SegmentRequest>), String> {
-    let root_request = SegmentRequest {
-        url: playlist_url.to_owned(),
-        fallback_query: None,
-        range: None,
-    };
-    let (resolved_url, raw_body) = fetch_segment_with_url(client, &root_request)?;
-    let text =
-        String::from_utf8(raw_body).map_err(|_| "Couldn’t read audio playlist.".to_owned())?;
-    match parse_m3u8(&resolved_url, &text)? {
-        ParsedPlaylist::Media {
-            init_segment,
-            segments,
-        } => Ok((init_segment, segments)),
-        ParsedPlaylist::Master(variants) => {
-            let first = variants
-                .first()
-                .ok_or("Audio playlist contains no playable variants.")?;
-            let (variant_url, sub_body) = fetch_segment_with_url(client, first)?;
-            let sub_text = String::from_utf8(sub_body)
-                .map_err(|_| "Couldn’t read audio playlist.".to_owned())?;
-            match parse_m3u8(&variant_url, &sub_text)? {
-                ParsedPlaylist::Media {
-                    init_segment,
-                    segments,
-                } => Ok((init_segment, segments)),
-                ParsedPlaylist::Master(_) => Err("Nested audio playlists aren’t supported.".into()),
-            }
-        }
-    }
+    url: &str,
+) -> Result<(bool, Vec<String>), String> {
+    let response = fetch(client, url)?;
+    let final_url = response.url().as_str().to_owned();
+    let body = response
+        .text()
+        .map_err(|_| "Couldn’t read audio playlist.")?;
+    parse_m3u8(&final_url, &body)
 }
 
 fn prepare_hls(
     client: reqwest::blocking::Client,
     stream: &AudioStream,
 ) -> Result<PreparedStream, String> {
-    let (init_segment, segments) = resolve_media_playlist(&client, &stream.url)?;
-    let mut segments_iter = segments.into_iter();
-    let first_segment = segments_iter
-        .next()
-        .ok_or("Audio playlist contains no segments.")?;
-
-    let buffer = SharedBuffer::new(None);
-    if let Some(init) = init_segment {
-        let init_bytes = fetch_segment(&client, &init)?;
-        let _ = buffer.push(&init_bytes);
+    let (is_master, mut urls) = fetch_m3u8(&client, &stream.url)?;
+    if is_master {
+        let first = urls
+            .first()
+            .ok_or("Audio playlist contains no playable variants.")?;
+        urls = fetch_m3u8(&client, first)?.1;
     }
-    let first_bytes = fetch_segment(&client, &first_segment)?;
-    let _ = buffer.push(&first_bytes);
-
-    let remaining: Vec<SegmentRequest> = segments_iter.collect();
-    if remaining.is_empty() {
-        buffer.mark_eof();
-    } else {
-        let worker_buffer = Arc::clone(&buffer);
-        let _ = std::thread::Builder::new()
-            .name("soundcumulus-hls".into())
-            .spawn(move || {
-                for segment in remaining {
-                    if worker_buffer.is_cancelled() {
-                        return;
-                    }
-                    if let Ok(bytes) = fetch_segment(&client, &segment) {
-                        if !worker_buffer.push(&bytes) {
-                            return;
-                        }
-                    } else {
-                        worker_buffer.mark_failed();
-                        return;
-                    }
-                }
-                worker_buffer.mark_eof();
-            });
+    if urls.is_empty() {
+        return Err("Audio playlist contains no segments.".into());
     }
+    let mut segments = urls.into_iter();
+    start_stream(None, &stream.mime_type, move || {
+        let Some(segment_url) = segments.next() else {
+            return Ok(None);
+        };
+        let bytes = fetch(&client, &segment_url)?
+            .bytes()
+            .map(|b| b.to_vec())
+            .map_err(|_| "Couldn’t read audio data.".to_owned())?;
+        Ok(Some(bytes))
+    })
+}
 
-    let known_len = buffer.final_len();
-    let decoder = match build_decoder(Arc::clone(&buffer), known_len, &stream.mime_type) {
-        Ok(decoder) => decoder,
-        Err(error) => {
-            buffer.cancel();
-            return Err(error);
+fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .map_err(|error| format!("Couldn’t initialize audio client: {error}"))?;
+    if stream.protocol == "hls" {
+        return prepare_hls(client, stream);
+    }
+    let mut response = fetch(&client, &stream.url)?;
+    let total_len = response.content_length();
+    start_stream(total_len, &stream.mime_type, move || {
+        let mut chunk = vec![0_u8; CHUNK_BYTES];
+        let read = response
+            .read(&mut chunk)
+            .map_err(|_| "Couldn’t read audio stream.".to_owned())?;
+        if read == 0 {
+            return Ok(None);
         }
-    };
-    Ok(PreparedStream {
-        decoder,
-        buffer,
-        mime_type: stream.mime_type.clone(),
+        chunk.truncate(read);
+        Ok(Some(chunk))
     })
 }
 
@@ -612,20 +351,10 @@ impl PreparedStream {
     }
 }
 
-fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
-    let client = http_client()?;
-    if is_hls_stream(stream) {
-        prepare_hls(client, stream)
-    } else {
-        prepare_progressive(&client, stream)
-    }
-}
-
 pub fn prepare_track_stream(token: &str, track: &Track) -> Result<PreparedStream, String> {
-    let candidates = api::stream_candidates(track)?;
     let mut last_error = String::from("This track has no supported stream.");
-    for candidate in candidates {
-        match api::resolve_transcoding(token, track, &candidate)
+    for candidate in api::stream_candidates(track)? {
+        match api::resolve_transcoding(token, track, candidate)
             .and_then(|stream| prepare_stream(&stream))
         {
             Ok(prepared) => return Ok(prepared),
@@ -638,26 +367,18 @@ pub fn prepare_track_stream(token: &str, track: &Track) -> Result<PreparedStream
 pub struct Player {
     sink: Option<rodio::MixerDeviceSink>,
     output: Option<rodio::Player>,
-    active_buffer: Option<Arc<SharedBuffer>>,
-    active_mime_type: String,
-    download_failed: Arc<AtomicBool>,
+    buffer: Option<Arc<SharedBuffer>>,
+    mime_type: String,
     volume: f32,
 }
 
 impl Player {
-    pub fn new() -> Self {
-        let sink = rodio::DeviceSinkBuilder::open_default_sink()
-            .ok()
-            .map(|mut sink| {
-                sink.log_on_drop(false);
-                sink
-            });
+    pub const fn new() -> Self {
         Self {
-            sink,
+            sink: None,
             output: None,
-            active_buffer: None,
-            active_mime_type: String::new(),
-            download_failed: Arc::new(AtomicBool::new(false)),
+            buffer: None,
+            mime_type: String::new(),
             volume: 0.8,
         }
     }
@@ -677,14 +398,12 @@ impl Player {
     pub fn play_prepared(&mut self, prepared: PreparedStream) -> Result<(), String> {
         self.stop();
         let volume = self.volume;
-        let sink = self.ensure_sink()?;
-        let rodio_player = rodio::Player::connect_new(sink.mixer());
-        rodio_player.set_volume(volume);
-        rodio_player.append(prepared.decoder);
-        self.download_failed = prepared.buffer.failed_flag();
-        self.active_buffer = Some(prepared.buffer);
-        self.active_mime_type = prepared.mime_type;
-        self.output = Some(rodio_player);
+        let output = rodio::Player::connect_new(self.ensure_sink()?.mixer());
+        output.set_volume(volume);
+        output.append(prepared.decoder);
+        self.buffer = Some(prepared.buffer);
+        self.mime_type = prepared.mime_type;
+        self.output = Some(output);
         Ok(())
     }
 
@@ -701,14 +420,13 @@ impl Player {
     }
 
     pub fn stop(&mut self) {
-        if let Some(buffer) = self.active_buffer.take() {
+        if let Some(buffer) = self.buffer.take() {
             buffer.cancel();
         }
         if let Some(output) = self.output.take() {
             output.stop();
         }
-        self.active_mime_type.clear();
-        self.download_failed = Arc::new(AtomicBool::new(false));
+        self.mime_type.clear();
     }
 
     pub fn position(&self) -> f64 {
@@ -718,20 +436,24 @@ impl Player {
     }
 
     pub fn set_volume(&mut self, volume: f32) {
-        let clamped = volume.clamp(0., 1.);
-        self.volume = clamped;
+        self.volume = volume.clamp(0., 1.);
         if let Some(output) = &self.output {
-            output.set_volume(clamped);
+            output.set_volume(self.volume);
         }
     }
 
     pub fn failed(&self) -> bool {
-        self.download_failed.load(Ordering::Relaxed)
+        self.buffer
+            .as_deref()
+            .is_some_and(|b| b.failed.load(Ordering::Relaxed))
             && self.output.as_ref().is_some_and(rodio::Player::empty)
     }
 
     pub fn finished(&self) -> bool {
-        !self.download_failed.load(Ordering::Relaxed)
+        !self
+            .buffer
+            .as_deref()
+            .is_some_and(|b| b.failed.load(Ordering::Relaxed))
             && self.output.as_ref().is_some_and(rodio::Player::empty)
     }
 
@@ -739,35 +461,35 @@ impl Player {
         let Ok(target) = Duration::try_from_secs_f64(seconds.max(0.)) else {
             return;
         };
-        let was_paused = self.output.as_ref().is_some_and(rodio::Player::is_paused);
-        if let Some(output) = &self.output
-            && output.try_seek(target).is_ok()
+        if self
+            .output
+            .as_ref()
+            .is_some_and(|output| output.try_seek(target).is_ok())
         {
             return;
         }
-        // If an HLS stream was opened non-seekably while downloading and has now finished
-        // buffering, upgrade to a seekable decoder over the complete buffer.
-        let Some(buffer) = self.active_buffer.clone() else {
+        let Some(buffer) = self.buffer.clone() else {
             return;
         };
         let Some(len) = buffer.final_len() else {
             return;
         };
-        let Ok(decoder) = build_decoder(buffer, Some(len), &self.active_mime_type) else {
+        let Ok(decoder) = build_decoder(buffer, Some(len), &self.mime_type) else {
             return;
         };
+        let was_paused = self.output.as_ref().is_some_and(rodio::Player::is_paused);
         let volume = self.volume;
         let Ok(sink) = self.ensure_sink() else {
             return;
         };
-        let next_output = rodio::Player::connect_new(sink.mixer());
-        next_output.set_volume(volume);
+        let next = rodio::Player::connect_new(sink.mixer());
+        next.set_volume(volume);
         if was_paused {
-            next_output.pause();
+            next.pause();
         }
-        next_output.append(decoder);
-        let _ = next_output.try_seek(target);
-        if let Some(previous) = self.output.replace(next_output) {
+        next.append(decoder);
+        let _ = next.try_seek(target);
+        if let Some(previous) = self.output.replace(next) {
             previous.stop();
         }
     }
@@ -784,90 +506,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_media_m3u8_with_init_map_byteranges_and_relative_segments() {
-        let playlist = "\
-#EXTM3U
-#EXT-X-VERSION:7
-#EXT-X-MAP:URI=\"init.mp4\",BYTERANGE=\"600@0\"
-#EXTINF:4.0,
-#EXT-X-BYTERANGE:1000@600
-seg.m4s
-#EXTINF:4.0,
-#EXT-X-BYTERANGE:500
-seg.m4s
-#EXTINF:4.0,
-https://cf-hls-media.sndcdn.com/seg1.m4s?sig=1
-#EXT-X-ENDLIST
-";
-        let parsed = parse_m3u8(
-            "https://cf-hls-media.sndcdn.com/playlist/index.m3u8?Policy=abc",
-            playlist,
-        );
+    fn parses_m3u8_media_init_map_master_and_rejects_http() {
+        let media = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:4.0,\nseg0.m4s\nhttps://cdn.test/seg1.m4s\n";
         assert_eq!(
-            parsed,
-            Ok(ParsedPlaylist::Media {
-                init_segment: Some(SegmentRequest {
-                    url: "https://cf-hls-media.sndcdn.com/playlist/init.mp4".into(),
-                    fallback_query: Some("Policy=abc".into()),
-                    range: Some(ByteRange {
-                        start: 0,
-                        end_inclusive: 599,
-                    }),
-                }),
-                segments: vec![
-                    SegmentRequest {
-                        url: "https://cf-hls-media.sndcdn.com/playlist/seg.m4s".into(),
-                        fallback_query: Some("Policy=abc".into()),
-                        range: Some(ByteRange {
-                            start: 600,
-                            end_inclusive: 1599,
-                        }),
-                    },
-                    SegmentRequest {
-                        url: "https://cf-hls-media.sndcdn.com/playlist/seg.m4s".into(),
-                        fallback_query: Some("Policy=abc".into()),
-                        range: Some(ByteRange {
-                            start: 1600,
-                            end_inclusive: 2099,
-                        }),
-                    },
-                    SegmentRequest {
-                        url: "https://cf-hls-media.sndcdn.com/seg1.m4s?sig=1".into(),
-                        fallback_query: None,
-                        range: None,
-                    },
-                ],
-            })
+            parse_m3u8("https://cdn.test/hls/index.m3u8", media),
+            Ok((
+                false,
+                vec![
+                    "https://cdn.test/hls/init.mp4".into(),
+                    "https://cdn.test/hls/seg0.m4s".into(),
+                    "https://cdn.test/seg1.m4s".into(),
+                ]
+            ))
+        );
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=128000\naudio/128.m3u8\n";
+        assert_eq!(
+            parse_m3u8("https://cdn.test/master.m3u8", master),
+            Ok((true, vec!["https://cdn.test/audio/128.m3u8".into()]))
+        );
+        assert!(
+            parse_m3u8(
+                "https://cdn.test/i.m3u8",
+                "#EXTM3U\nhttp://cdn.test/a.mp3\n"
+            )
+            .is_err()
         );
     }
 
     #[test]
-    fn parses_master_m3u8_and_rejects_non_https_segments() {
-        let master = "\
-#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=128000
-audio/128.m3u8
-";
-        assert_eq!(
-            parse_m3u8("https://cf-hls-media.sndcdn.com/master.m3u8", master),
-            Ok(ParsedPlaylist::Master(vec![SegmentRequest {
-                url: "https://cf-hls-media.sndcdn.com/audio/128.m3u8".into(),
-                fallback_query: None,
-                range: None,
-            }]))
-        );
-        let insecure = "#EXTM3U\nhttp://example.com/seg.mp3\n";
-        assert!(parse_m3u8("https://cf-hls-media.sndcdn.com/index.m3u8", insecure).is_err());
-    }
-
-    #[test]
-    fn streaming_reader_reads_and_seeks_across_buffered_data() {
+    fn streaming_reader_reads_and_seeks() {
         let buffer = SharedBuffer::new(Some(6));
         assert!(buffer.push(b"abc"));
         assert!(buffer.push(b"def"));
-        buffer.mark_eof();
+        buffer.finish(false);
 
-        let mut reader = StreamingReader::new(buffer);
+        let mut reader = StreamingReader { buffer, pos: 0 };
         let mut out = [0_u8; 3];
         assert_eq!(reader.read(&mut out).ok(), Some(3));
         assert_eq!(&out, b"abc");
