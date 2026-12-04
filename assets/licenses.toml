@@ -12,6 +12,23 @@
 #                 or "packaged" (installed beside it)
 #                 or "dependency" (arrives via a Rust dependency)
 
+# --- First-party assets
+
+[[asset]]
+id = "soundcumulus-app-icons"
+kind = "artwork"
+name = "SoundCumulus application icon"
+author = "rom100main"
+copyright = "Copyright (c) 2026 rom100main"
+source = "first-party"
+revision = "first-party"
+license = "MIT"
+license_file = "LICENSE"
+distribution = "packaged"
+paths = [
+    "packaging/icons/**",
+]
+
 # --- Assets arriving via Rust dependencies
 
 [[asset]]
