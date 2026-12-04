@@ -225,10 +225,8 @@ impl SoundCumulus {
         .detach();
         let history_track = track.clone();
         let history_token = token.clone();
-        let stream = cx.background_spawn(async move {
-            let audio_stream = api::stream(&token, &track)?;
-            player::prepare_stream(&audio_stream)
-        });
+        let stream =
+            cx.background_spawn(async move { player::prepare_track_stream(&token, &track) });
         cx.spawn(async move |this, cx| {
             let result = stream.await;
             _ = this.update(cx, |this, cx| {

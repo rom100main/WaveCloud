@@ -53,6 +53,8 @@ pub struct Track {
     pub waveform_url: Option<String>,
     #[serde(default)]
     pub artwork_url: Option<String>,
+    #[serde(default, rename = "track_authorization")]
+    pub authorization: Option<String>,
     #[serde(default)]
     pub media: Option<Media>,
 }
@@ -429,58 +431,77 @@ pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn stream(token: &str, track: &Track) -> Result<AudioStream, String> {
+fn transcoding_priority(transcoding: &Transcoding) -> Option<u8> {
+    let protocol = transcoding.format.protocol.as_str();
+    let mime = transcoding.format.mime_type.to_ascii_lowercase();
+    let hq = transcoding.quality == "hq";
+    if protocol == "progressive" {
+        return Some(u8::from(!hq));
+    }
+    if protocol != "hls" {
+        return None;
+    }
+    if mime.contains("mp4") || mime.contains("aac") {
+        Some(if hq { 2 } else { 3 })
+    } else if mime.contains("mpeg") || mime.contains("mp3") {
+        Some(if hq { 4 } else { 5 })
+    } else if mime.contains("ogg") && !mime.contains("opus") {
+        Some(6)
+    } else {
+        Some(7)
+    }
+}
+
+pub fn stream_candidates(track: &Track) -> Result<Vec<Transcoding>, String> {
+    let media = track
+        .media
+        .as_ref()
+        .ok_or("This track has no playable stream.")?;
+    let mut candidates: Vec<(u8, usize, &Transcoding)> = media
+        .transcodings
+        .iter()
+        .enumerate()
+        .filter_map(|(index, transcoding)| {
+            transcoding_priority(transcoding).map(|priority| (priority, index, transcoding))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return Err("This track has no supported stream.".into());
+    }
+    candidates.sort_by_key(|(priority, index, _)| (*priority, *index));
+    Ok(candidates
+        .into_iter()
+        .map(|(_, _, transcoding)| transcoding.clone())
+        .collect())
+}
+
+pub fn resolve_transcoding(
+    token: &str,
+    track: &Track,
+    candidate: &Transcoding,
+) -> Result<AudioStream, String> {
     #[derive(Deserialize)]
     struct Audio {
         url: String,
     }
 
-    let media = track
-        .media
-        .as_ref()
-        .ok_or("This track has no playable stream.")?;
-    let candidate = media
-        .transcodings
-        .iter()
-        .find(|t| t.format.protocol == "progressive" && t.quality == "hq")
-        .or_else(|| {
-            media
-                .transcodings
-                .iter()
-                .find(|t| t.format.protocol == "progressive")
-        })
-        .or_else(|| {
-            media
-                .transcodings
-                .iter()
-                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("mpeg"))
-        })
-        .or_else(|| {
-            media
-                .transcodings
-                .iter()
-                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("mp4"))
-        })
-        .or_else(|| {
-            media
-                .transcodings
-                .iter()
-                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("ogg"))
-        })
-        .or_else(|| {
-            media
-                .transcodings
-                .iter()
-                .find(|t| t.format.protocol == "hls")
-        })
-        .ok_or("This track has no supported stream.")?;
     let url = reqwest::Url::parse(&candidate.url).map_err(|_| "Invalid stream URL")?;
     if url.scheme() != "https" || url.host_str() != Some("api-v2.soundcloud.com") {
         return Err("Invalid stream host.".into());
     }
-    let response = client()?
-        .get(url)
-        .query(&[("oauth_token", token)])
+    let has_track_auth = url
+        .query_pairs()
+        .any(|(name, _)| name == "track_authorization");
+    let mut request = client()?.get(url).query(&[("oauth_token", token)]);
+    if !has_track_auth
+        && let Some(auth) = track
+            .authorization
+            .as_deref()
+            .filter(|value| !value.is_empty())
+    {
+        request = request.query(&[("track_authorization", auth)]);
+    }
+    let response = request
         .send()
         .map_err(|e| format!("Couldn’t load audio: {}", e.without_url()))?;
     if !response.status().is_success() {
@@ -633,6 +654,60 @@ mod tests {
         if let Ok(playlist) = playlist {
             assert_eq!(playlist.key(), "23");
             assert!(playlist.tracks.is_empty());
+        }
+    }
+
+    #[test]
+    fn transcodings_prefer_progressive_then_aac_hls_before_legacy_mp3_hls() {
+        let parsed: Result<Track, _> = serde_json::from_str(
+            r#"{
+                "urn": "soundcloud:tracks:99",
+                "title": "Demo",
+                "track_authorization": "auth-token",
+                "user": { "urn": "soundcloud:users:1", "username": "Artist" },
+                "media": {
+                    "transcodings": [
+                        {
+                            "url": "https://api-v2.soundcloud.com/media/hls-mp3",
+                            "quality": "sq",
+                            "format": { "protocol": "hls", "mime_type": "audio/mpeg" }
+                        },
+                        {
+                            "url": "https://api-v2.soundcloud.com/media/hls-opus",
+                            "quality": "sq",
+                            "format": { "protocol": "hls", "mime_type": "audio/ogg; codecs=\"opus\"" }
+                        },
+                        {
+                            "url": "https://api-v2.soundcloud.com/media/hls-aac",
+                            "quality": "sq",
+                            "format": { "protocol": "hls", "mime_type": "audio/mp4; codecs=\"mp4a.40.2\"" }
+                        },
+                        {
+                            "url": "https://api-v2.soundcloud.com/media/prog",
+                            "quality": "sq",
+                            "format": { "protocol": "progressive", "mime_type": "audio/mpeg" }
+                        }
+                    ]
+                }
+            }"#,
+        );
+        assert!(parsed.is_ok());
+        if let Ok(track) = parsed {
+            assert_eq!(track.authorization.as_deref(), Some("auth-token"));
+            let ordered = stream_candidates(&track);
+            assert!(ordered.is_ok());
+            if let Ok(candidates) = ordered {
+                let urls: Vec<&str> = candidates.iter().map(|c| c.url.as_str()).collect();
+                assert_eq!(
+                    urls,
+                    vec![
+                        "https://api-v2.soundcloud.com/media/prog",
+                        "https://api-v2.soundcloud.com/media/hls-aac",
+                        "https://api-v2.soundcloud.com/media/hls-mp3",
+                        "https://api-v2.soundcloud.com/media/hls-opus",
+                    ]
+                );
+            }
         }
     }
 }
