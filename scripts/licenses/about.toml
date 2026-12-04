@@ -31,6 +31,6 @@ targets = [
 ignore-dev-dependencies = true
 ignore-build-dependencies = false
 ignore-transitive-dependencies = false
-private = { ignore = true }
+private = { ignore = false }
 
 workarounds = ["ring", "rustls", "cocoa"]

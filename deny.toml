@@ -41,7 +41,7 @@ allow = [
 ]
 
 [licenses.private]
-ignore = true
+ignore = false
 
 [bans]
 multiple-versions = "warn"
