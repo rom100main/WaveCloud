@@ -2,8 +2,10 @@
 name = "SoundCumulus"
 version = "0.1.0"
 edition = "2024"
+publish = false
 
 [dependencies]
+conv = "0.3.3"
 futures = "0.3.34"
 gpui-kit = "0.11.0"
 gpui-pre-reqwest-client = "0.3.14"
@@ -20,3 +22,22 @@ objc2-foundation = "0.3.2"
 
 [target."cfg(windows)".build-dependencies]
 embed-resource = "3.0.12"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+excessive_nesting = "deny"
+# DENY PANICS:
+unwrap_used = "deny"
+expect_used = "deny"
+indexing_slicing = "deny"
+arithmetic_side_effects = "deny"
+unreachable = "deny"
+unimplemented = "deny"
+unchecked_time_subtraction = "deny"
+todo = "deny"
+string_slice = "deny"
+panic_in_result_fn = "deny"
+panic = "deny"
+exit = "deny"
+as_conversions = "deny"
