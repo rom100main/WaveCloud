@@ -5,10 +5,8 @@
 
 mod api;
 mod comment_timeline;
-#[cfg(target_os = "macos")]
 mod login;
 mod play_order;
-#[cfg(target_os = "macos")]
 mod player;
 mod ui;
 
@@ -39,8 +37,19 @@ impl AssetSource for AppAssets {
 }
 
 fn main() {
-    gpui_kit::application()
-        .with_assets(AppAssets)
+    #[cfg(target_os = "windows")]
+    // SAFETY: Called at the very start of `main` before any other threads exist,
+    // as required by `gpui-webview` so the WebView2 child view renders on Windows.
+    unsafe {
+        std::env::set_var("GPUI_DISABLE_DIRECT_COMPOSITION", "true");
+    }
+
+    #[cfg(target_os = "linux")]
+    let app = gpui_kit::platform::linux(gpui_kit::WindowingModes::X11);
+    #[cfg(not(target_os = "linux"))]
+    let app = gpui_kit::application();
+
+    app.with_assets(AppAssets)
         .with_http_client(std::sync::Arc::new(reqwest_client::ReqwestClient::new()))
         .run(|cx| {
             gpui_kit::init(cx);
@@ -83,10 +92,7 @@ fn main() {
                 let view = cx.new(|cx| ui::SoundCumulus::new(window, cx));
                 view.update(cx, |view, cx| {
                     ui::SoundCumulus::start_clock(window, cx);
-                    #[cfg(target_os = "macos")]
                     view.start_login(window, cx);
-                    #[cfg(not(target_os = "macos"))]
-                    let _ = view;
                 });
                 view
             }) {

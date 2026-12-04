@@ -1,13 +1,9 @@
 use super::{Page, PlaybackState, SoundCumulus};
 use crate::api;
-#[cfg(target_os = "macos")]
 use crate::login::LoginView;
-#[cfg(target_os = "macos")]
-use futures::StreamExt;
 use gpui_kit::{AppContext as _, Context, Window};
 
 impl SoundCumulus {
-    #[cfg(target_os = "macos")]
     pub fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match LoginView::new(window, cx) {
             Ok(login) => self.login = Some(login),
@@ -18,32 +14,27 @@ impl SoundCumulus {
             }
         }
         self.status = None;
-        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
-        cx.spawn(async move |this, cx| {
-            while let Some(token) = receiver.next().await {
-                let _ = this.update(cx, |this, cx| {
-                    if this.login.is_some() && !this.loading {
-                        this.login = None;
-                        this.connect(token, cx);
-                    }
-                });
-            }
-        })
-        .detach();
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
                     .await;
-                let active = this
-                    .update(cx, |this, _| {
-                        this.login.as_ref().is_some_and(|login| {
-                            login.scan_cookies(sender.clone());
-                            true
-                        })
+                let keep_polling = this
+                    .update(cx, |this, cx| {
+                        let Some(login) = &this.login else {
+                            return false;
+                        };
+                        if !this.loading
+                            && let Some(token) = login.oauth_token(cx)
+                        {
+                            this.login = None;
+                            this.connect(token, cx);
+                            return false;
+                        }
+                        true
                     })
                     .unwrap_or(false);
-                if !active {
+                if !keep_polling {
                     break;
                 }
             }
@@ -85,10 +76,10 @@ impl SoundCumulus {
         .detach();
     }
 
-    #[cfg(target_os = "macos")]
-    pub(super) fn sign_out(&mut self, cx: &mut Context<Self>) {
-        LoginView::clear_session();
-        self.player.pause();
+    pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login = None;
+        LoginView::clear_session(window, cx);
+        self.player.stop();
         self.playback = PlaybackState::Idle;
         self.bump_play_generation();
         self.bump_request_generation();

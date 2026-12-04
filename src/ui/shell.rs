@@ -219,11 +219,8 @@ impl SoundCumulus {
                         .icon(IconName::LogOut)
                         .tooltip("Sign out")
                         .accessibility_label("Sign out")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            #[cfg(target_os = "macos")]
-                            this.sign_out(cx);
-                            #[cfg(not(target_os = "macos"))]
-                            let _ = (this, cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.sign_out(window, cx);
                         })),
                 );
         } else {

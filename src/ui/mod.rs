@@ -6,7 +6,6 @@ mod keyboard;
 mod navigation;
 mod playback;
 mod player_controls;
-#[cfg(target_os = "macos")]
 mod session;
 mod shell;
 
@@ -14,18 +13,16 @@ pub use keyboard::init_shortcuts;
 
 use crate::api::{Comment, Playlist, Track, User};
 use crate::comment_timeline::CommentTimeline;
-#[cfg(target_os = "macos")]
 use crate::login::LoginView;
 use crate::play_order::PlayOrder;
-#[cfg(target_os = "macos")]
 use crate::player::Player;
 use gpui_kit::component::{
     input::{InputEvent, InputState},
     slider::{SliderEvent, SliderState},
 };
 use gpui_kit::{
-    AppContext, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState, Subscription,
-    UniformListScrollHandle, Window, px,
+    App, AppContext, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState,
+    Subscription, UniformListScrollHandle, Window, px,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -192,7 +189,6 @@ pub struct SoundCumulus {
     search_users: Vec<User>,
     search_playlists: Vec<Playlist>,
     artist_tab: &'static str,
-    #[cfg(target_os = "macos")]
     login: Option<LoginView>,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
@@ -232,7 +228,6 @@ pub struct SoundCumulus {
     position: f64,
     pending_seek: Option<u64>,
     play_generation: u64,
-    #[cfg(target_os = "macos")]
     player: Player,
     comments: Vec<Comment>,
     title: String,
@@ -328,7 +323,6 @@ impl SoundCumulus {
             });
         let volume_subscription = cx.subscribe_in(volume_slider, window, |this, _, event, _, _| {
             if let SliderEvent::Change(value) = event {
-                #[cfg(target_os = "macos")]
                 this.player.set_volume(value.end());
             }
         });
@@ -377,7 +371,10 @@ impl SoundCumulus {
                 window,
                 cx,
             );
-        let content_subscription = cx.observe_self(|this, _| this.sync_content_rows());
+        let content_subscription = cx.observe_self(|this, cx| {
+            this.sync_content_rows();
+            this.sync_login_visibility(cx);
+        });
         Self {
             keyboard_focus,
             keyboard_region: KeyboardRegion::Content,
@@ -410,7 +407,6 @@ impl SoundCumulus {
             search_users: Vec::new(),
             search_playlists: Vec::new(),
             artist_tab: "All",
-            #[cfg(target_os = "macos")]
             login: None,
             search_input,
             _search_subscription: search_subscription,
@@ -440,7 +436,6 @@ impl SoundCumulus {
             position: 0.,
             pending_seek: None,
             play_generation: 0,
-            #[cfg(target_os = "macos")]
             player: Player::new(),
             comments: Vec::new(),
             title: String::new(),
@@ -561,6 +556,12 @@ impl SoundCumulus {
         );
         self.content_rows = rows;
         self.content_revision = Some(revision);
+    }
+
+    fn sync_login_visibility(&self, cx: &App) {
+        if let Some(login) = &self.login {
+            login.set_visible(self.page == Page::Home && self.user.is_none(), cx);
+        }
     }
 }
 

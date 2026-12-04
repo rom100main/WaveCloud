@@ -1,81 +1,93 @@
-//! The `SoundCloud` sign-in page is hosted by `WebKit` on macOS.
-use futures::channel::mpsc::UnboundedSender;
-use gpui_kit::{Context, NativeView, Window};
-use objc2::{
-    class, msg_send,
-    rc::{Allocated, Retained},
-    runtime::AnyObject,
-};
-use objc2_foundation::{NSArray, NSHTTPCookie, NSString};
-use std::ptr::NonNull;
+//! Cross-platform `SoundCloud` sign-in hosted via `gpui-webview` (`Wry`).
+use std::path::PathBuf;
 
-#[link(name = "WebKit", kind = "framework")]
-unsafe extern "C" {}
+use gpui_kit::{App, AppContext as _, Entity, Window};
+use gpui_webview::WebView;
+use wry::{Theme, WebContext, WebViewBuilder};
+
+const SIGNIN_URL: &str = "https://soundcloud.com/signin";
+
+fn webview_data_dir() -> Option<PathBuf> {
+    let dir = dirs::data_local_dir()?.join("SoundCumulus").join("webview");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return None;
+    }
+    Some(dir)
+}
+
+fn is_soundcloud_domain(domain: Option<&str>) -> bool {
+    domain.is_some_and(|domain| {
+        let trimmed = domain.trim_start_matches('.');
+        trimmed.eq_ignore_ascii_case("soundcloud.com")
+            || trimmed.to_ascii_lowercase().ends_with(".soundcloud.com")
+    })
+}
 
 pub struct LoginView {
-    pub view: NativeView,
-    webview: Retained<AnyObject>,
+    pub view: Entity<WebView>,
+    _web_context: WebContext,
 }
 
 impl LoginView {
-    pub fn new<T: 'static>(window: &mut Window, cx: &mut Context<T>) -> Result<Self, String> {
-        // WebKit and GPUI native views are created and used on the UI thread.
-        unsafe {
-            let webview: Allocated<AnyObject> = msg_send![class!(WKWebView), alloc];
-            let webview: Retained<AnyObject> = msg_send![webview, init];
-            let url_string = NSString::from_str("https://soundcloud.com/signin");
-            let url: Retained<AnyObject> = msg_send![class!(NSURL), URLWithString: &*url_string];
-            let request: Retained<AnyObject> =
-                msg_send![class!(NSURLRequest), requestWithURL: &*url];
-            let _: *mut AnyObject = msg_send![&*webview, loadRequest: &*request];
-            let view = NativeView::new(NonNull::from(&*webview).cast(), window, cx)
-                .map_err(|e| format!("Couldn’t open sign-in: {e}"))?;
-            Ok(Self { view, webview })
-        }
+    pub fn new(window: &mut Window, cx: &mut App) -> Result<Self, String> {
+        let mut web_context = WebContext::new(webview_data_dir());
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context).with_url(SIGNIN_URL);
+        let webview = WebView::build(builder, window, cx)
+            .map_err(|error| format!("Couldn’t open sign-in: {error}"))?;
+        let _ = webview.set_theme(Theme::Dark);
+        let view = cx.new(|_| webview);
+        Ok(Self {
+            view,
+            _web_context: web_context,
+        })
     }
 
-    pub fn clear_session() {
-        // Only cookies belonging to SoundCloud's domains are removed from this app's store.
-        unsafe {
-            let store: Retained<AnyObject> =
-                msg_send![class!(WKWebsiteDataStore), defaultDataStore];
-            let cookie_store: Retained<AnyObject> = msg_send![&*store, httpCookieStore];
-            let store_for_callback = cookie_store.clone();
-            let completion = block2::RcBlock::new(
-                move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-                    for cookie in cookies.as_ref() {
-                        let domain = cookie.domain().to_string();
-                        if domain == "soundcloud.com" || domain.ends_with(".soundcloud.com") {
-                            let _: () = msg_send![&*store_for_callback, deleteCookie: &*cookie, completionHandler: std::ptr::null::<AnyObject>()];
-                        }
-                    }
-                },
-            );
-            let _: () = msg_send![&*cookie_store, getAllCookies: &*completion];
-        }
+    pub fn oauth_token(&self, cx: &App) -> Option<String> {
+        let cookies = self.view.read(cx).raw().cookies().ok()?;
+        cookies.into_iter().find_map(|cookie| {
+            let value = cookie.value();
+            (cookie.name() == "oauth_token"
+                && !value.is_empty()
+                && is_soundcloud_domain(cookie.domain()))
+            .then(|| value.to_owned())
+        })
     }
 
-    pub fn scan_cookies(&self, sender: UnboundedSender<String>) {
-        // WebKit delivers the completion on the main thread. Only the SoundCloud
-        // session cookie is forwarded, and it is never logged or persisted here.
-        unsafe {
-            let config: Retained<AnyObject> = msg_send![&*self.webview, configuration];
-            let store: Retained<AnyObject> = msg_send![&*config, websiteDataStore];
-            let cookies: Retained<AnyObject> = msg_send![&*store, httpCookieStore];
-            let completion =
-                block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-                    let cookies = cookies.as_ref();
-                    for cookie in cookies {
-                        let domain = cookie.domain().to_string();
-                        if cookie.name().to_string() == "oauth_token"
-                            && (domain == "soundcloud.com" || domain == ".soundcloud.com")
-                        {
-                            let _ = sender.unbounded_send(cookie.value().to_string());
-                            break;
-                        }
-                    }
-                });
-            let _: () = msg_send![&*cookies, getAllCookies: &*completion];
+    pub fn set_visible(&self, visible: bool, cx: &App) {
+        let _ = self.view.read(cx).set_visible(visible);
+    }
+
+    pub fn clear_session(window: &mut Window, cx: &mut App) {
+        let mut web_context = WebContext::new(webview_data_dir());
+        let builder = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_visible(false)
+            .with_url("about:blank");
+        let Ok(webview) = WebView::build(builder, window, cx) else {
+            return;
+        };
+        if let Ok(cookies) = webview.raw().cookies() {
+            for cookie in cookies {
+                if is_soundcloud_domain(cookie.domain()) {
+                    let _ = webview.raw().delete_cookie(&cookie);
+                }
+            }
         }
+        drop(webview);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_soundcloud_domain;
+
+    #[test]
+    fn matches_only_soundcloud_cookie_domains() {
+        assert!(is_soundcloud_domain(Some("soundcloud.com")));
+        assert!(is_soundcloud_domain(Some(".soundcloud.com")));
+        assert!(is_soundcloud_domain(Some("api-v2.soundcloud.com")));
+        assert!(is_soundcloud_domain(Some(".SoundCloud.COM")));
+        assert!(!is_soundcloud_domain(Some("evilsoundcloud.com")));
+        assert!(!is_soundcloud_domain(Some("soundcloud.com.evil.test")));
+        assert!(!is_soundcloud_domain(None));
     }
 }

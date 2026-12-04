@@ -95,6 +95,15 @@ pub struct Transcoding {
 #[derive(Clone, Debug, Deserialize)]
 pub struct StreamFormat {
     pub protocol: String,
+    #[serde(default)]
+    pub mime_type: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct AudioStream {
+    pub url: String,
+    pub protocol: String,
+    pub mime_type: String,
 }
 fn partial_tracks<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
@@ -420,7 +429,7 @@ pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
     }
     Ok(())
 }
-pub fn stream(token: &str, track: &Track) -> Result<String, String> {
+pub fn stream(token: &str, track: &Track) -> Result<AudioStream, String> {
     #[derive(Deserialize)]
     struct Audio {
         url: String,
@@ -439,6 +448,24 @@ pub fn stream(token: &str, track: &Track) -> Result<String, String> {
                 .transcodings
                 .iter()
                 .find(|t| t.format.protocol == "progressive")
+        })
+        .or_else(|| {
+            media
+                .transcodings
+                .iter()
+                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("mpeg"))
+        })
+        .or_else(|| {
+            media
+                .transcodings
+                .iter()
+                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("mp4"))
+        })
+        .or_else(|| {
+            media
+                .transcodings
+                .iter()
+                .find(|t| t.format.protocol == "hls" && t.format.mime_type.contains("ogg"))
         })
         .or_else(|| {
             media
@@ -469,7 +496,11 @@ pub fn stream(token: &str, track: &Track) -> Result<String, String> {
     if url.scheme() != "https" {
         return Err("Invalid audio URL.".into());
     }
-    Ok(audio.url)
+    Ok(AudioStream {
+        url: audio.url,
+        protocol: candidate.format.protocol.clone(),
+        mime_type: candidate.format.mime_type.clone(),
+    })
 }
 pub fn waveform(track: &Track) -> Result<Vec<u32>, String> {
     #[derive(Deserialize)]

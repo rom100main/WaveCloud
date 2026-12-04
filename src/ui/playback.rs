@@ -1,5 +1,6 @@
 use super::{Page, PlaybackState, SoundCumulus};
 use crate::api::{self, Track};
+use crate::player::{self, PreparedStream};
 use conv::{ConvUtil as _, FloatError, UnwrapOrInf as _};
 use gpui_kit::{AppContext as _, Context, Window};
 
@@ -115,12 +116,15 @@ impl SoundCumulus {
     fn finish_stream_load(
         &mut self,
         generation: u64,
-        result: Result<String, String>,
+        result: Result<PreparedStream, String>,
         history_track: Track,
         history_token: String,
         cx: &mut Context<Self>,
     ) {
         if self.play_generation != generation {
+            if let Ok(prepared) = result {
+                prepared.cancel();
+            }
             return;
         }
         let play_when_ready = matches!(
@@ -131,8 +135,7 @@ impl SoundCumulus {
         );
         self.playback = PlaybackState::Idle;
         match result {
-            #[cfg(target_os = "macos")]
-            Ok(url) => match self.player.play_url(&url) {
+            Ok(prepared) => match self.player.play_prepared(prepared) {
                 Ok(()) => {
                     if let Some(timestamp) = self.pending_seek.take() {
                         let seconds = ms_to_seconds(timestamp);
@@ -149,17 +152,11 @@ impl SoundCumulus {
                 }
                 Err(error) => self.status = Some(error),
             },
-            #[cfg(not(target_os = "macos"))]
-            Ok(_) => {
-                let _ = (play_when_ready, history_track, history_token);
-                self.status = Some("Playback currently requires macOS.".into());
-            }
             Err(error) => self.status = Some(error),
         }
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     fn record_track_play(
         &mut self,
         history_track: Track,
@@ -192,8 +189,7 @@ impl SoundCumulus {
         {
             self.set_viewed_track(track.clone(), cx);
         }
-        #[cfg(target_os = "macos")]
-        self.player.pause();
+        self.player.stop();
         self.selected = Some(track.clone());
         self.comments.clear();
         self.waveform.clear();
@@ -206,7 +202,6 @@ impl SoundCumulus {
         self.status = None;
         let generation = self.bump_play_generation();
         let token = self.token.clone();
-        #[cfg(target_os = "macos")]
         self.player
             .set_volume(self.volume_slider.read(cx).value().end());
         let details_track = track.clone();
@@ -230,7 +225,10 @@ impl SoundCumulus {
         .detach();
         let history_track = track.clone();
         let history_token = token.clone();
-        let stream = cx.background_spawn(async move { api::stream(&token, &track) });
+        let stream = cx.background_spawn(async move {
+            let audio_stream = api::stream(&token, &track)?;
+            player::prepare_stream(&audio_stream)
+        });
         cx.spawn(async move |this, cx| {
             let result = stream.await;
             _ = this.update(cx, |this, cx| {
@@ -244,7 +242,6 @@ impl SoundCumulus {
     pub(super) fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
         if let Some(duration) = self.selected.as_ref().and_then(|track| track.duration) {
             let position = f64::from(fraction.clamp(0., 1.)) * ms_to_seconds(duration);
-            #[cfg(target_os = "macos")]
             if !self.playback.is_loading() {
                 self.player.seek(position);
             }
@@ -334,7 +331,6 @@ impl SoundCumulus {
             self.play_track(track, cx);
             return;
         }
-        #[cfg(target_os = "macos")]
         if self.selected.is_some() && !self.playback.is_loading() {
             if self.playback.is_playing() {
                 self.player.pause();
@@ -348,7 +344,6 @@ impl SoundCumulus {
         cx.notify();
     }
 
-    #[cfg(target_os = "macos")]
     fn tick_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.player.failed() {
             self.playback = PlaybackState::Paused;
@@ -380,11 +375,15 @@ impl SoundCumulus {
             self.detail_seek_slider
                 .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
         }
-        if let Some(duration) = self.selected.as_ref().and_then(|track| track.duration)
-            && self.position > 1.
-            && self.position >= ms_to_seconds(duration) - 0.25
-            && !self.shift_queue(true, true, cx)
-        {
+        let reached_end = self.player.finished()
+            || self
+                .selected
+                .as_ref()
+                .and_then(|track| track.duration)
+                .is_some_and(|duration| {
+                    self.position > 1. && self.position >= ms_to_seconds(duration) - 0.25
+                });
+        if reached_end && !self.shift_queue(true, true, cx) {
             self.playback = PlaybackState::Paused;
         }
         cx.notify();
@@ -412,7 +411,6 @@ impl SoundCumulus {
                     .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
             }
         }
-        #[cfg(target_os = "macos")]
         if self.playback.is_playing() {
             self.tick_playing(window, cx);
         }

@@ -111,7 +111,6 @@ impl SoundCumulus {
                         .child("From your feed"),
                 );
         }
-        #[cfg(target_os = "macos")]
         if let Some(login) = &self.login {
             return content
                 .child(
@@ -120,7 +119,7 @@ impl SoundCumulus {
                         .font_semibold()
                         .child("Sign in to SoundCloud"),
                 )
-                .child(div().flex_1().min_h_96().child(login.view.clone()))
+                .child(div().w_full().h(px(560.)).child(login.view.clone()))
                 .child(
                     Button::new("cancel-login")
                         .ghost()
@@ -131,42 +130,35 @@ impl SoundCumulus {
                         })),
                 );
         }
-        #[cfg(target_os = "macos")]
-        {
-            content.child(
-                div()
-                    .mt_6()
-                    .p_6()
-                    .rounded_lg()
-                    .bg(cx.theme().muted)
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_xl()
-                            .font_semibold()
-                            .child("Connect to SoundCloud"),
-                    )
-                    .child("Sign in securely in the SoundCloud window to access your music.")
-                    .child(
-                        Button::new("connect")
-                            .primary()
-                            .label(if self.loading {
-                                "Connecting…"
-                            } else {
-                                "Sign in with SoundCloud"
-                            })
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.start_login(window, cx);
-                            })),
-                    ),
-            )
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            content.child("SoundCloud sign-in currently requires macOS.")
-        }
+        content.child(
+            div()
+                .mt_6()
+                .p_6()
+                .rounded_lg()
+                .bg(cx.theme().muted)
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(
+                    div()
+                        .text_xl()
+                        .font_semibold()
+                        .child("Connect to SoundCloud"),
+                )
+                .child("Sign in securely in the SoundCloud window to access your music.")
+                .child(
+                    Button::new("connect")
+                        .primary()
+                        .label(if self.loading {
+                            "Connecting…"
+                        } else {
+                            "Sign in with SoundCloud"
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.start_login(window, cx);
+                        })),
+                ),
+        )
     }
 
     fn search_header(&self, content: Div, cx: &Context<Self>) -> Div {
