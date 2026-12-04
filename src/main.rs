@@ -12,7 +12,10 @@ mod play_order;
 mod player;
 mod ui;
 
-use gpui_kit::*;
+use gpui_kit::{
+    AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions, point, px, rgb, size,
+};
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound, Shuffle, Repeat, Repeat1]);
 
@@ -45,9 +48,9 @@ fn main() {
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // SoundCloud's orange is the product accent; the rest uses semantic theme roles.
             let theme = gpui_kit::component::Theme::global_mut(cx);
-            theme.primary = rgb(0xff5500).into();
-            theme.primary_hover = rgb(0xe64c00).into();
-            theme.primary_active = rgb(0xcc4400).into();
+            theme.primary = rgb(0x00ff_5500).into();
+            theme.primary_hover = rgb(0x00e6_4c00).into();
+            theme.primary_active = rgb(0x00cc_4400).into();
             let orange = theme.primary;
             let hover = theme.primary_hover;
             let active = theme.primary_active;
@@ -75,17 +78,21 @@ fn main() {
                 }),
                 ..gpui_kit::component::TitleBar::window_options()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SoundCumulus");
                 let view = cx.new(|cx| ui::SoundCumulus::new(window, cx));
                 view.update(cx, |view, cx| {
-                    view.start_clock(window, cx);
+                    ui::SoundCumulus::start_clock(window, cx);
                     #[cfg(target_os = "macos")]
                     view.start_login(window, cx);
+                    #[cfg(not(target_os = "macos"))]
+                    let _ = view;
                 });
                 view
-            })
-            .expect("Could not open SoundCumulus");
+            }) {
+                eprintln!("Could not open SoundCumulus: {error}");
+                return;
+            }
             cx.activate(true);
         });
 }

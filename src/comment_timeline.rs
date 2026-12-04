@@ -71,7 +71,19 @@ mod tests {
     use serde_json::json;
 
     fn comments(timestamps: &[u64]) -> Vec<Comment> {
-        timestamps.iter().map(|timestamp| serde_json::from_value(json!({"body":"hi","timestamp":timestamp,"user":{"id":1,"username":"listener"}})).unwrap()).collect()
+        let items: Vec<Comment> = timestamps
+            .iter()
+            .filter_map(|timestamp| {
+                serde_json::from_value(json!({
+                    "body": "hi",
+                    "timestamp": timestamp,
+                    "user": { "id": 1, "username": "listener" }
+                }))
+                .ok()
+            })
+            .collect();
+        assert_eq!(items.len(), timestamps.len());
+        items
     }
 
     #[test]

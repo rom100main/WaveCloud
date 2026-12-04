@@ -121,8 +121,8 @@ pub struct Comment {
 enum Collection<T> {
     Page {
         collection: Vec<T>,
-        #[serde(default, rename = "next_href")]
-        _next_href: Option<String>,
+        #[serde(default)]
+        next_href: Option<String>,
     },
     Items(Vec<T>),
 }
@@ -227,12 +227,12 @@ fn visit_pages<T: serde::de::DeserializeOwned>(
             }
             Collection::Page {
                 collection,
-                _next_href,
+                next_href,
             } => {
                 if !on_page(collection) {
                     break;
                 }
-                next = _next_href
+                next = next_href
                     .map(|value| reqwest::Url::parse(&value))
                     .transpose()
                     .map_err(|_| "SoundCloud returned an invalid page URL.")?;
@@ -290,7 +290,7 @@ pub fn playlist(token: &str, id: &str) -> Result<Playlist, String> {
         .flatten()
         .filter_map(|v| {
             v.get("id")
-                .and_then(|id| id.as_u64())
+                .and_then(serde_json::Value::as_u64)
                 .map(|id| id.to_string())
         })
         .collect();
@@ -401,10 +401,10 @@ pub fn comments(token: &str, id: &str) -> Result<Vec<Comment>, String> {
     )
 }
 pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
-    let urn = if !track.urn.is_empty() {
-        track.urn.clone()
-    } else {
+    let urn = if track.urn.is_empty() {
         format!("soundcloud:tracks:{}", track.key())
+    } else {
+        track.urn.clone()
     };
     let response = client()?
         .post("https://api-v2.soundcloud.com/me/play-history")
@@ -421,6 +421,11 @@ pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
     Ok(())
 }
 pub fn stream(token: &str, track: &Track) -> Result<String, String> {
+    #[derive(Deserialize)]
+    struct Audio {
+        url: String,
+    }
+
     let media = track
         .media
         .as_ref()
@@ -457,10 +462,6 @@ pub fn stream(token: &str, track: &Track) -> Result<String, String> {
             response.status()
         ));
     }
-    #[derive(Deserialize)]
-    struct Audio {
-        url: String,
-    }
     let audio: Audio = response
         .json()
         .map_err(|e| format!("Couldn’t read audio stream: {e}"))?;
@@ -471,21 +472,24 @@ pub fn stream(token: &str, track: &Track) -> Result<String, String> {
     Ok(audio.url)
 }
 pub fn waveform(track: &Track) -> Result<Vec<u32>, String> {
+    #[derive(Deserialize)]
+    struct Waveform {
+        samples: Vec<u32>,
+    }
+
     let url = track
         .waveform_url
         .as_deref()
         .ok_or("Waveform unavailable")?;
     let mut url = reqwest::Url::parse(url).map_err(|_| "Invalid waveform URL")?;
-    if url.scheme() != "https" || !url.host_str().is_some_and(|host| host == "wave.sndcdn.com") {
+    if url.scheme() != "https" || url.host_str().is_none_or(|host| host != "wave.sndcdn.com") {
         return Err("Invalid waveform host.".into());
     }
-    if url.path().ends_with(".png") {
-        let path = url.path().replace(".png", ".json");
-        url.set_path(&path);
-    }
-    #[derive(Deserialize)]
-    struct Waveform {
-        samples: Vec<u32>,
+    let path = url.path().to_owned();
+    if let Some((base, ext)) = path.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("png")
+    {
+        url.set_path(&format!("{base}.json"));
     }
     let response = client()?
         .get(url)
@@ -503,15 +507,13 @@ pub fn waveform(track: &Track) -> Result<Vec<u32>, String> {
 impl User {
     pub fn key(&self) -> String {
         self.id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| self.urn.clone())
+            .map_or_else(|| self.urn.clone(), |id| id.to_string())
     }
 }
 impl Track {
     pub fn key(&self) -> String {
         self.id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| self.urn.clone())
+            .map_or_else(|| self.urn.clone(), |id| id.to_string())
     }
 }
 impl Playlist {
@@ -520,8 +522,7 @@ impl Playlist {
             return self.urn.clone();
         }
         self.id
-            .map(|id| id.to_string())
-            .unwrap_or_else(|| self.urn.clone())
+            .map_or_else(|| self.urn.clone(), |id| id.to_string())
     }
 }
 
@@ -531,51 +532,76 @@ mod tests {
 
     #[test]
     fn parses_current_soundcloud_track_without_legacy_ids() {
-        let track: Track = serde_json::from_str(
+        let parsed: Result<Track, _> = serde_json::from_str(
             r#"{
             "urn":"soundcloud:tracks:1234", "title":"A track", "duration":40000,
             "likes_count":271, "user":{"urn":"soundcloud:users:12345", "username":"An artist"}
         }"#,
-        )
-        .unwrap();
-        assert_eq!(track.key(), "soundcloud:tracks:1234");
-        assert_eq!(track.user.key(), "soundcloud:users:12345");
-        assert_eq!(track.likes_count, Some(271));
+        );
+        assert!(parsed.is_ok());
+        if let Ok(track) = parsed {
+            assert_eq!(track.key(), "soundcloud:tracks:1234");
+            assert_eq!(track.user.key(), "soundcloud:users:12345");
+            assert_eq!(track.likes_count, Some(271));
+        }
     }
 
     #[test]
     fn parses_paginated_and_legacy_collections() {
-        let page: Collection<Playlist> = serde_json::from_str(
+        let page: Result<Collection<Playlist>, _> = serde_json::from_str(
             r#"{"collection":[{"urn":"soundcloud:playlists:12","title":"Mix"}],"next_href":null}"#,
-        )
-        .unwrap();
-        assert_eq!(page.items()[0].key(), "soundcloud:playlists:12");
-        let legacy: Collection<Playlist> =
-            serde_json::from_str(r#"[{"id":23,"title":"Mix"}]"#).unwrap();
-        assert_eq!(legacy.items()[0].key(), "23");
+        );
+        assert!(page.is_ok());
+        if let Ok(page) = page {
+            assert_eq!(
+                page.items().first().map(Playlist::key).as_deref(),
+                Some("soundcloud:playlists:12")
+            );
+        }
+        let legacy: Result<Collection<Playlist>, _> =
+            serde_json::from_str(r#"[{"id":23,"title":"Mix"}]"#);
+        assert!(legacy.is_ok());
+        if let Ok(legacy) = legacy {
+            assert_eq!(
+                legacy.items().first().map(Playlist::key).as_deref(),
+                Some("23")
+            );
+        }
     }
     #[test]
     fn page_urls_keep_credentials_on_soundcloud() {
         let input = reqwest::Url::parse(
             "https://api-v2.soundcloud.com/me/library/all?cursor=next&oauth_token=old",
-        )
-        .unwrap();
-        let output = safe_page_url(input).unwrap();
-        assert_eq!(output.query(), Some("cursor=next"));
+        );
+        assert!(input.is_ok());
+        if let Ok(input) = input {
+            let output = safe_page_url(input);
+            assert!(output.is_ok());
+            if let Ok(output) = output {
+                assert_eq!(output.query(), Some("cursor=next"));
+            }
+        }
         for url in [
             "https://example.com/steal",
             "http://api-v2.soundcloud.com/me",
             "https://api-v2.soundcloud.com.evil.test/me",
         ] {
-            assert!(safe_page_url(reqwest::Url::parse(url).unwrap()).is_err());
+            let parsed = reqwest::Url::parse(url);
+            assert!(parsed.is_ok());
+            if let Ok(parsed) = parsed {
+                assert!(safe_page_url(parsed).is_err());
+            }
         }
     }
 
     #[test]
     fn playlist_partial_tracks_do_not_break_metadata() {
-        let playlist: Playlist =
-            serde_json::from_str(r#"{"id":"23","title":"Mix","tracks":[{"id":1}]}"#).unwrap();
-        assert_eq!(playlist.key(), "23");
-        assert!(playlist.tracks.is_empty());
+        let playlist: Result<Playlist, _> =
+            serde_json::from_str(r#"{"id":"23","title":"Mix","tracks":[{"id":1}]}"#);
+        assert!(playlist.is_ok());
+        if let Ok(playlist) = playlist {
+            assert_eq!(playlist.key(), "23");
+            assert!(playlist.tracks.is_empty());
+        }
     }
 }

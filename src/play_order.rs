@@ -7,7 +7,7 @@ pub enum RepeatMode {
 }
 
 impl RepeatMode {
-    pub fn next(self) -> Self {
+    pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::Queue,
             Self::Queue => Self::One,
@@ -60,8 +60,8 @@ impl PlayOrder {
             return Some(current);
         }
         if !self.shuffle {
-            return if current + 1 < len {
-                Some(current + 1)
+            return if let Some(next) = current.checked_add(1).filter(|&next| next < len) {
+                Some(next)
             } else if self.repeat == RepeatMode::Queue {
                 Some(0)
             } else {
@@ -70,9 +70,11 @@ impl PlayOrder {
         }
 
         self.include_appended(len, current);
-        if self.cursor + 1 < self.history.len() {
-            self.cursor += 1;
-            return Some(self.history[self.cursor]);
+        if let Some(next_cursor) = self.cursor.checked_add(1)
+            && let Some(&index) = self.history.get(next_cursor)
+        {
+            self.cursor = next_cursor;
+            return Some(index);
         }
         if self.remaining.is_empty() && self.repeat == RepeatMode::Queue {
             self.remaining = (0..len).filter(|index| *index != current).collect();
@@ -86,7 +88,7 @@ impl PlayOrder {
         let slot = rand::random_range(0..self.remaining.len());
         let next = self.remaining.swap_remove(slot);
         self.history.push(next);
-        self.cursor += 1;
+        self.cursor = self.history.len().saturating_sub(1);
         Some(next)
     }
 
@@ -95,21 +97,19 @@ impl PlayOrder {
             return None;
         }
         if !self.shuffle {
-            return if current > 0 {
-                Some(current - 1)
+            return if let Some(previous) = current.checked_sub(1) {
+                Some(previous)
             } else if self.repeat == RepeatMode::Queue {
-                Some(len - 1)
+                len.checked_sub(1)
             } else {
                 None
             };
         }
         self.include_appended(len, current);
-        if self.cursor == 0 {
-            None
-        } else {
-            self.cursor -= 1;
-            Some(self.history[self.cursor])
-        }
+        let previous_cursor = self.cursor.checked_sub(1)?;
+        let &index = self.history.get(previous_cursor)?;
+        self.cursor = previous_cursor;
+        Some(index)
     }
 }
 
@@ -138,17 +138,25 @@ mod tests {
         let mut current = 0;
         let mut seen = vec![current];
         for _ in 0..3 {
-            current = order.next(4, current, true).unwrap();
-            assert!(!seen.contains(&current));
-            seen.push(current);
+            let next = order.next(4, current, true);
+            assert!(next.is_some());
+            if let Some(next) = next {
+                current = next;
+                assert!(!seen.contains(&current));
+                seen.push(current);
+            }
         }
         assert_eq!(order.next(4, current, true), None);
-        let previous = order.previous(4, current).unwrap();
-        assert_eq!(order.next(4, previous, false), Some(current));
+        let previous = order.previous(4, current);
+        assert!(previous.is_some());
+        if let Some(previous) = previous {
+            assert_eq!(order.next(4, previous, false), Some(current));
+        }
         assert_eq!(order.next(5, current, true), Some(4));
         order.repeat = RepeatMode::Queue;
-        let next = order.next(5, 4, true).unwrap();
-        assert_ne!(next, 4);
+        let next = order.next(5, 4, true);
+        assert!(next.is_some());
+        assert_ne!(next, Some(4));
         order.reset(2, 1);
         assert_eq!(order.next(2, 1, true), Some(0));
     }

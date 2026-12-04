@@ -1,4 +1,4 @@
-//! macOS audio output, backed by AVFoundation.
+//! macOS audio output, backed by `AVFoundation`.
 use objc2::{class, msg_send, rc::Retained, runtime::AnyObject};
 use objc2_core_media::CMTime;
 use objc2_foundation::NSString;

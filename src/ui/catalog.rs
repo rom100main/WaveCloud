@@ -1,7 +1,7 @@
 use super::{Page, SoundCumulus};
 use crate::api::{self, Track, User};
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui_kit::{AppContext as _, Context};
 
 impl SoundCumulus {
     pub(super) fn load_tracks(
@@ -15,8 +15,7 @@ impl SoundCumulus {
             cx.notify();
             return;
         }
-        self.request_generation += 1;
-        let generation = self.request_generation;
+        let generation = self.bump_request_generation();
         self.loading = true;
         self.status = None;
         self.tracks.clear();
@@ -50,20 +49,50 @@ impl SoundCumulus {
         cx.notify();
     }
 
+    fn apply_favorites_page(
+        &mut self,
+        generation: u64,
+        result: Result<Option<Vec<Track>>, String>,
+        seen: &mut std::collections::HashSet<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.request_generation != generation {
+            return false;
+        }
+        match result {
+            Ok(Some(tracks)) => {
+                let tracks: Vec<_> = tracks
+                    .into_iter()
+                    .filter(|track| seen.insert(track.key()))
+                    .collect();
+                if self.queue_favorites_generation == Some(generation) {
+                    self.queue.extend(tracks.iter().cloned());
+                }
+                self.tracks.extend(tracks);
+            }
+            Ok(None) => self.loading = false,
+            Err(error) => {
+                self.loading = false;
+                self.status = Some(error);
+            }
+        }
+        cx.notify();
+        self.loading
+    }
+
     pub(super) fn load_favorites(&mut self, cx: &mut Context<Self>) {
         if self.token.is_empty() {
             self.status = Some("Connect your SoundCloud account first.".into());
             cx.notify();
             return;
         }
-        self.request_generation += 1;
-        let generation = self.request_generation;
+        let generation = self.bump_request_generation();
         self.loading = true;
         self.status = None;
         self.title = "Favorites".into();
         self.tracks.clear();
         let token = self.token.clone();
-        let user_id = self.user.as_ref().map(User::key).unwrap_or_default();
+        let user_id = self.user.as_ref().map_or_else(String::new, User::key);
         let (sender, mut receiver) = futures::channel::mpsc::unbounded();
         cx.background_spawn(async move {
             let result = api::favorites_pages(&token, &user_id, |tracks| {
@@ -77,28 +106,7 @@ impl SoundCumulus {
             while let Some(result) = receiver.next().await {
                 let keep_receiving = this
                     .update(cx, |this, cx| {
-                        if this.request_generation != generation {
-                            return false;
-                        }
-                        match result {
-                            Ok(Some(tracks)) => {
-                                let tracks: Vec<_> = tracks
-                                    .into_iter()
-                                    .filter(|track| seen.insert(track.key()))
-                                    .collect();
-                                if this.queue_favorites_generation == Some(generation) {
-                                    this.queue.extend(tracks.iter().cloned());
-                                }
-                                this.tracks.extend(tracks);
-                            }
-                            Ok(None) => this.loading = false,
-                            Err(error) => {
-                                this.loading = false;
-                                this.status = Some(error);
-                            }
-                        }
-                        cx.notify();
-                        this.loading
+                        this.apply_favorites_page(generation, result, &mut seen, cx)
                     })
                     .unwrap_or(false);
                 if !keep_receiving {
@@ -123,7 +131,7 @@ impl SoundCumulus {
             self.remember(cx);
         }
         self.page = Page::Search;
-        self.submitted_query = query.clone();
+        self.submitted_query.clone_from(&query);
         if self.search_tab == "Tracks" {
             self.load_tracks(
                 format!("Results for ‘{query}’"),
@@ -137,8 +145,7 @@ impl SoundCumulus {
             cx.notify();
             return;
         }
-        self.request_generation += 1;
-        let generation = self.request_generation;
+        let generation = self.bump_request_generation();
         self.loading = true;
         self.status = None;
         self.search_users.clear();
@@ -176,14 +183,13 @@ impl SoundCumulus {
 
     pub(super) fn load_following(&mut self, cx: &mut Context<Self>) {
         let token = self.token.clone();
-        let id = self.user.as_ref().map(User::key).unwrap_or_default();
+        let id = self.user.as_ref().map_or_else(String::new, User::key);
         if token.is_empty() {
             self.status = Some("Connect your SoundCloud account first.".into());
             cx.notify();
             return;
         }
-        self.request_generation += 1;
-        let generation = self.request_generation;
+        let generation = self.bump_request_generation();
         self.loading = true;
         let task = cx.background_spawn(async move { api::following(&token, &id) });
         cx.spawn(async move |this, cx| {
@@ -211,8 +217,7 @@ impl SoundCumulus {
         self.artist_tab = tab;
         let id = user.key();
         if tab == "Albums" || tab == "Playlists" {
-            self.request_generation += 1;
-            let generation = self.request_generation;
+            let generation = self.bump_request_generation();
             self.loading = true;
             self.artist_playlists.clear();
             self.status = None;
@@ -234,8 +239,7 @@ impl SoundCumulus {
             })
             .detach();
         } else if tab == "Reposts" || tab == "All" {
-            self.request_generation += 1;
-            let generation = self.request_generation;
+            let generation = self.bump_request_generation();
             self.loading = true;
             self.artist_playlists.clear();
             self.tracks.clear();
@@ -267,7 +271,7 @@ impl SoundCumulus {
             .detach();
         } else {
             self.load_tracks(
-                user.username.clone(),
+                user.username,
                 move |token| {
                     let mut tracks = api::artist_tracks(&token, &id)?;
                     if tab == "Popular tracks" {
@@ -287,8 +291,7 @@ impl SoundCumulus {
         self.viewed_track = Some(track.clone());
         self.viewed_waveform.clear();
         self.viewed_comments.clear();
-        self.view_generation += 1;
-        let generation = self.view_generation;
+        let generation = self.bump_view_generation();
         self.view_loading = true;
         let token = self.token.clone();
         let task = cx.background_spawn(async move {

@@ -1,10 +1,10 @@
-use super::{Page, SoundCumulus};
+use super::{Page, PlaybackState, SoundCumulus};
 use crate::api;
 #[cfg(target_os = "macos")]
 use crate::login::LoginView;
 #[cfg(target_os = "macos")]
 use futures::StreamExt;
-use gpui_kit::*;
+use gpui_kit::{AppContext as _, Context, Window};
 
 impl SoundCumulus {
     #[cfg(target_os = "macos")]
@@ -37,12 +37,10 @@ impl SoundCumulus {
                     .await;
                 let active = this
                     .update(cx, |this, _| {
-                        if let Some(login) = &this.login {
+                        this.login.as_ref().is_some_and(|login| {
                             login.scan_cookies(sender.clone());
                             true
-                        } else {
-                            false
-                        }
+                        })
                     })
                     .unwrap_or(false);
                 if !active {
@@ -91,9 +89,9 @@ impl SoundCumulus {
     pub(super) fn sign_out(&mut self, cx: &mut Context<Self>) {
         LoginView::clear_session();
         self.player.pause();
-        self.playing = false;
-        self.play_generation += 1;
-        self.request_generation += 1;
+        self.playback = PlaybackState::Idle;
+        self.bump_play_generation();
+        self.bump_request_generation();
         self.token.clear();
         self.user = None;
         self.back_stack.clear();
@@ -105,7 +103,7 @@ impl SoundCumulus {
         self.play_order.reset(0, 0);
         self.queue_collection = None;
         self.pending_collection = None;
-        self.collection_generation += 1;
+        self.bump_collection_generation();
         self.queue_favorites_generation = None;
         self.session_history.clear();
         self.selected = None;
@@ -113,7 +111,7 @@ impl SoundCumulus {
         self.viewed_favorites_generation = None;
         self.viewed_comments.clear();
         self.viewed_waveform.clear();
-        self.view_generation += 1;
+        self.bump_view_generation();
         self.view_loading = false;
         self.comments.clear();
         self.waveform.clear();
@@ -121,8 +119,6 @@ impl SoundCumulus {
         self.page = Page::Home;
         self.status = None;
         self.loading = false;
-        self.player_loading = false;
-        self.stream_ready = false;
         cx.notify();
     }
 }

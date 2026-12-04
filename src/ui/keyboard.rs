@@ -1,27 +1,38 @@
 use super::{ContentRow, KeyboardRegion, Page, PlaylistSource, SoundCumulus};
 use crate::api::{Playlist, Track};
-use gpui_kit::*;
+use gpui_kit::{App, Context, KeyBinding, ScrollStrategy, Window};
 
-actions!(
-    sound_cumulus,
-    [
-        TogglePlayback,
-        MoveSelectionUp,
-        MoveSelectionDown,
-        ActivateSelection,
-        PlaySelection,
-        PreviousTrack,
-        NextTrack,
-        PreviousTab,
-        NextTab,
-        FocusSearch,
-        NavigateBack,
-        NavigateForward,
-        FocusSidebar,
-        FocusContent,
-        FocusQueue
-    ]
-);
+// The gpui `actions!` macro generates unit structs deriving `PartialEq` without `Eq`;
+// that lint can only be suppressed around the macro expansion.
+#[allow(clippy::derive_partial_eq_without_eq)]
+mod action_defs {
+    gpui_kit::actions!(
+        sound_cumulus,
+        [
+            TogglePlayback,
+            MoveSelectionUp,
+            MoveSelectionDown,
+            ActivateSelection,
+            PlaySelection,
+            PreviousTrack,
+            NextTrack,
+            PreviousTab,
+            NextTab,
+            FocusSearch,
+            NavigateBack,
+            NavigateForward,
+            FocusSidebar,
+            FocusContent,
+            FocusQueue
+        ]
+    );
+}
+
+pub use action_defs::{
+    ActivateSelection, FocusContent, FocusQueue, FocusSearch, FocusSidebar, MoveSelectionDown,
+    MoveSelectionUp, NavigateBack, NavigateForward, NextTab, NextTrack, PlaySelection, PreviousTab,
+    PreviousTrack, TogglePlayback,
+};
 
 pub fn init_shortcuts(cx: &mut App) {
     let list = Some("SoundCumulus && !Input");
@@ -64,14 +75,12 @@ pub fn init_shortcuts(cx: &mut App) {
 }
 
 pub(super) fn advance_selection(current: Option<usize>, len: usize, down: bool) -> Option<usize> {
-    if len == 0 {
-        return None;
-    }
+    let last = len.checked_sub(1)?;
     Some(match current {
-        Some(index) if down => index.saturating_add(1).min(len - 1),
-        Some(index) => index.saturating_sub(1).min(len - 1),
+        Some(index) if down => index.saturating_add(1).min(last),
+        Some(index) => index.saturating_sub(1).min(last),
         None if down => 0,
-        None => len - 1,
+        None => last,
     })
 }
 
@@ -80,9 +89,11 @@ impl SoundCumulus {
         if self.keyboard_selection_visible
             && self.keyboard_region == KeyboardRegion::Content
             && let Some(index) = self.content_cursor
-            && index + 1 < self.content_scroll.item_count()
+            && let Some(item_index) = index.checked_add(1)
+            && item_index < self.content_scroll.item_count()
         {
-            self.content_scroll.remeasure_items(index + 1..index + 2);
+            self.content_scroll
+                .remeasure_items(item_index..item_index.saturating_add(1));
         }
     }
 
@@ -104,15 +115,21 @@ impl SoundCumulus {
                 self.content_cursor =
                     advance_selection(self.content_cursor, self.content_rows.len(), down);
                 if let Some(index) = self.content_cursor {
-                    self.content_scroll.scroll_to_reveal_item(index + 1);
+                    self.content_scroll
+                        .scroll_to_reveal_item(index.saturating_add(1));
                 }
             }
             KeyboardRegion::Sidebar => {
-                self.sidebar_cursor =
-                    advance_selection(self.sidebar_cursor, 4 + self.playlists.len(), down);
-                if let Some(index) = self.sidebar_cursor.filter(|index| *index >= 4) {
+                self.sidebar_cursor = advance_selection(
+                    self.sidebar_cursor,
+                    self.playlists.len().saturating_add(4),
+                    down,
+                );
+                if let Some(playlist_index) =
+                    self.sidebar_cursor.and_then(|index| index.checked_sub(4))
+                {
                     self.sidebar_scroll
-                        .scroll_to_item(index - 4, ScrollStrategy::Nearest);
+                        .scroll_to_item(playlist_index, ScrollStrategy::Nearest);
                 }
             }
             KeyboardRegion::Queue => {
@@ -138,7 +155,7 @@ impl SoundCumulus {
         {
             let id = id.clone();
             let already_playing = self.track_is_active(&track);
-            self.collection_generation += 1;
+            self.bump_collection_generation();
             self.pending_collection = None;
             self.queue = self.tracks.clone();
             self.queue_index = index;
@@ -158,16 +175,69 @@ impl SoundCumulus {
         }
     }
 
-    fn start_playlist_from_keyboard(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
-        if self.pending_collection.as_deref() == Some(&playlist.key()) {
+    fn start_playlist_from_keyboard(&mut self, playlist: &Playlist, cx: &mut Context<Self>) {
+        let key = playlist.key();
+        if self.pending_collection.as_deref() == Some(key.as_str()) {
             return;
         }
-        if self.queue_collection.as_deref() == Some(&playlist.key())
-            && (self.playing || (self.player_loading && self.play_when_ready))
-        {
+        if self.queue_collection.as_deref() == Some(key.as_str()) && self.playback.is_active() {
             return;
         }
-        self.toggle_playlist(playlist, cx);
+        self.toggle_playlist(&key, cx);
+    }
+
+    fn activate_content_selection(&mut self, play: bool, cx: &mut Context<Self>) {
+        if self.page == Page::Track {
+            if let Some(track) = self.viewed_track.clone() {
+                self.start_track_from_keyboard(track, cx);
+            }
+            return;
+        }
+        let Some(row) = self
+            .content_cursor
+            .and_then(|index| self.content_rows.get(index))
+            .copied()
+        else {
+            return;
+        };
+        match row {
+            ContentRow::Track(index) => {
+                if let Some(track) = self.tracks.get(index).cloned() {
+                    if play {
+                        self.start_track_from_keyboard(track, cx);
+                    } else {
+                        self.open_track(track, cx);
+                    }
+                }
+            }
+            ContentRow::Playlist(source, index) => {
+                let playlist = match source {
+                    PlaylistSource::Library => self.playlists.get(index),
+                    PlaylistSource::Search => self.search_playlists.get(index),
+                    PlaylistSource::Artist => self.artist_playlists.get(index),
+                }
+                .cloned();
+                if let Some(playlist) = playlist {
+                    if play {
+                        self.start_playlist_from_keyboard(&playlist, cx);
+                    } else {
+                        self.open_playlist(playlist, cx);
+                    }
+                }
+            }
+            ContentRow::Artist(following, index) if !play => {
+                let user = if following {
+                    self.following.get(index)
+                } else {
+                    self.search_users.get(index)
+                }
+                .cloned();
+                if let Some(user) = user {
+                    self.open_artist(user, cx);
+                }
+            }
+            _ => {}
+        }
     }
 
     pub(super) fn activate_keyboard_selection(
@@ -177,7 +247,7 @@ impl SoundCumulus {
         cx: &mut Context<Self>,
     ) {
         if !self.keyboard_selection_visible
-            && !(self.keyboard_region == KeyboardRegion::Content && self.page == Page::Track)
+            && (self.keyboard_region != KeyboardRegion::Content || self.page != Page::Track)
         {
             return;
         }
@@ -186,13 +256,19 @@ impl SoundCumulus {
                 let Some(index) = self.sidebar_cursor else {
                     return;
                 };
-                if index < 4 {
-                    let page = [Page::Home, Page::Feed, Page::Search, Page::Library][index].clone();
+                if let Some(page) = [Page::Home, Page::Feed, Page::Search, Page::Library]
+                    .get(index)
+                    .cloned()
+                {
                     self.navigate_to(page, cx);
                     self.keyboard_region = KeyboardRegion::Content;
-                } else if let Some(playlist) = self.playlists.get(index - 4).cloned() {
+                } else if let Some(playlist) = index
+                    .checked_sub(4)
+                    .and_then(|playlist_index| self.playlists.get(playlist_index))
+                    .cloned()
+                {
                     if play {
-                        self.start_playlist_from_keyboard(playlist, cx);
+                        self.start_playlist_from_keyboard(&playlist, cx);
                     } else {
                         self.open_playlist(playlist, cx);
                         self.keyboard_region = KeyboardRegion::Content;
@@ -203,7 +279,7 @@ impl SoundCumulus {
                 if let Some(index) = self.queue_cursor
                     && let Some(track) = self.queue.get(index).cloned()
                 {
-                    self.collection_generation += 1;
+                    self.bump_collection_generation();
                     self.pending_collection = None;
                     self.queue_index = index;
                     self.play_order.reset(self.queue.len(), index);
@@ -218,56 +294,9 @@ impl SoundCumulus {
                 }
             }
             KeyboardRegion::Content => {
+                self.activate_content_selection(play, cx);
                 if self.page == Page::Track {
-                    if let Some(track) = self.viewed_track.clone() {
-                        self.start_track_from_keyboard(track, cx);
-                    }
                     return;
-                }
-                let Some(row) = self
-                    .content_cursor
-                    .and_then(|index| self.content_rows.get(index))
-                    .copied()
-                else {
-                    return;
-                };
-                match row {
-                    ContentRow::Track(index) => {
-                        if let Some(track) = self.tracks.get(index).cloned() {
-                            if play {
-                                self.start_track_from_keyboard(track, cx);
-                            } else {
-                                self.open_track(track, cx);
-                            }
-                        }
-                    }
-                    ContentRow::Playlist(source, index) => {
-                        let playlist = match source {
-                            PlaylistSource::Library => self.playlists.get(index),
-                            PlaylistSource::Search => self.search_playlists.get(index),
-                            PlaylistSource::Artist => self.artist_playlists.get(index),
-                        }
-                        .cloned();
-                        if let Some(playlist) = playlist {
-                            if play {
-                                self.start_playlist_from_keyboard(playlist, cx);
-                            } else {
-                                self.open_playlist(playlist, cx);
-                            }
-                        }
-                    }
-                    ContentRow::Artist(following, index) if !play => {
-                        let user = if following {
-                            self.following.get(index)
-                        } else {
-                            self.search_users.get(index)
-                        }
-                        .cloned();
-                        if let Some(user) = user {
-                            self.open_artist(user, cx);
-                        }
-                    }
-                    _ => {}
                 }
             }
         }
@@ -306,15 +335,18 @@ impl SoundCumulus {
             _ => return,
         };
         let current = tabs.iter().position(|tab| *tab == selected).unwrap_or(0);
+        let last = tabs.len().saturating_sub(1);
         let next = if forward {
-            (current + 1).min(tabs.len() - 1)
+            current.saturating_add(1).min(last)
         } else {
             current.saturating_sub(1)
         };
         if current == next {
             return;
         }
-        let tab = tabs[next];
+        let Some(&tab) = tabs.get(next) else {
+            return;
+        };
         match self.page {
             Page::Library => self.select_library_tab(tab, cx),
             Page::Artist(_) => {

@@ -6,14 +6,112 @@ use super::components::{
 use crate::api::{Playlist, Track, User};
 use gpui_kit::component::ActiveTheme;
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::*;
+use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
+
+fn playlist_artwork_url(playlist: &Playlist) -> Option<&str> {
+    playlist
+        .artwork_url
+        .as_deref()
+        .or(playlist.calculated_artwork_url.as_deref())
+        .or_else(|| {
+            playlist
+                .tracks
+                .iter()
+                .find_map(|track| track.artwork_url.as_deref())
+        })
+        .or_else(|| {
+            playlist
+                .user
+                .as_ref()
+                .and_then(|user| user.avatar_url.as_deref())
+        })
+}
 
 impl SoundCumulus {
+    fn playlist_row(&self, playlist: &Playlist, focused: bool, cx: &Context<Self>) -> AnyElement {
+        let playlist_key = playlist.key();
+        let title_playlist = playlist.clone();
+        let url = playlist_artwork_url(playlist);
+        let creator = playlist.user.clone();
+        let active = self
+            .pending_collection
+            .as_deref()
+            .is_some_and(|key| key == playlist_key)
+            || (self
+                .queue_collection
+                .as_deref()
+                .is_some_and(|key| key == playlist_key)
+                && self.playback.is_active());
+        div()
+            .flex()
+            .items_center()
+            .gap_3()
+            .py_2()
+            .border_b_1()
+            .border_color(cx.theme().border)
+            .child(
+                playback_artwork(
+                    SharedString::from(format!("collection-image-{playlist_key}")),
+                    url,
+                    &playlist.title,
+                    px(48.),
+                    active,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.toggle_playlist(&playlist_key, cx);
+                })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        keyboard_left_button(
+                            SharedString::from(format!("collection-{}", playlist.key())),
+                            playlist.title.clone(),
+                            focused,
+                            cx,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.open_playlist(title_playlist.clone(), cx);
+                        })),
+                    )
+                    .when_some(creator, |row, creator| {
+                        row.child(
+                            left_button(
+                                SharedString::from(format!(
+                                    "collection-creator-{}",
+                                    playlist.key()
+                                )),
+                                creator.username.clone(),
+                            )
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.open_artist(creator.clone(), cx);
+                                },
+                            )),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(format!("{} tracks", count(playlist.track_count))),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn playlist_buttons(
         &self,
         items: &[Playlist],
         focused: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let mut list = div().flex().flex_col().gap_2();
         if items.is_empty() {
@@ -26,97 +124,7 @@ impl SoundCumulus {
             ));
         }
         for playlist in items {
-            let image_playlist = playlist.clone();
-            let title_playlist = playlist.clone();
-            let url = playlist
-                .artwork_url
-                .as_deref()
-                .or(playlist.calculated_artwork_url.as_deref())
-                .or_else(|| {
-                    playlist
-                        .tracks
-                        .iter()
-                        .find_map(|track| track.artwork_url.as_deref())
-                })
-                .or_else(|| {
-                    playlist
-                        .user
-                        .as_ref()
-                        .and_then(|user| user.avatar_url.as_deref())
-                });
-            let creator = playlist.user.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        playback_artwork(
-                            SharedString::from(format!("collection-image-{}", playlist.key())),
-                            url,
-                            &playlist.title,
-                            px(48.),
-                            self.pending_collection
-                                .as_ref()
-                                .is_some_and(|key| *key == playlist.key())
-                                || (self
-                                    .queue_collection
-                                    .as_ref()
-                                    .is_some_and(|key| *key == playlist.key())
-                                    && (self.playing
-                                        || (self.player_loading && self.play_when_ready))),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.toggle_playlist(image_playlist.clone(), cx)
-                        })),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                keyboard_left_button(
-                                    SharedString::from(format!("collection-{}", playlist.key())),
-                                    playlist.title.clone(),
-                                    focused,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.open_playlist(title_playlist.clone(), cx)
-                                    },
-                                )),
-                            )
-                            .when_some(creator, |row, creator| {
-                                row.child(
-                                    left_button(
-                                        SharedString::from(format!(
-                                            "collection-creator-{}",
-                                            playlist.key()
-                                        )),
-                                        creator.username.clone(),
-                                    )
-                                    .text_sm()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| this.open_artist(creator.clone(), cx),
-                                    )),
-                                )
-                            }),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} tracks", count(playlist.track_count))),
-                    ),
-            );
+            list = list.child(self.playlist_row(playlist, focused, cx));
         }
         list.into_any_element()
     }
@@ -126,7 +134,7 @@ impl SoundCumulus {
         users: &[User],
         namespace: &'static str,
         focused: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> AnyElement {
         let mut list = div().flex().flex_col().gap_1();
         if users.is_empty() {
@@ -157,7 +165,7 @@ impl SoundCumulus {
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_artist(image_user.clone(), cx)
+                            this.open_artist(image_user.clone(), cx);
                         })),
                     )
                     .child(
@@ -169,7 +177,9 @@ impl SoundCumulus {
                                 cx,
                             )
                             .on_click(cx.listener(
-                                move |this, _, _, cx| this.open_artist(title_user.clone(), cx),
+                                move |this, _, _, cx| {
+                                    this.open_artist(title_user.clone(), cx);
+                                },
                             )),
                         ),
                     )
@@ -188,7 +198,7 @@ impl SoundCumulus {
         &self,
         tracks: &[Track],
         focused: bool,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
     ) -> impl IntoElement {
         let mut list = div().flex().flex_col().gap_1();
         if tracks.is_empty() {
@@ -232,7 +242,7 @@ impl SoundCumulus {
                             cx,
                         )
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.play_from_list(image_track.clone(), cx)
+                            this.play_from_list(image_track.clone(), cx);
                         }))
                     })
                     .child(
@@ -250,7 +260,7 @@ impl SoundCumulus {
                                 )
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
-                                        this.open_track(selected_track.clone(), cx)
+                                        this.open_track(selected_track.clone(), cx);
                                     },
                                 )),
                             )
@@ -261,7 +271,9 @@ impl SoundCumulus {
                                     cx,
                                 )
                                 .on_click(cx.listener(
-                                    move |this, _, _, cx| this.open_artist(artist.clone(), cx),
+                                    move |this, _, _, cx| {
+                                        this.open_artist(artist.clone(), cx);
+                                    },
                                 )),
                             ),
                     )

@@ -23,7 +23,45 @@ use gpui_kit::component::{
     input::{InputEvent, InputState},
     slider::{SliderEvent, SliderState},
 };
-use gpui_kit::*;
+use gpui_kit::{
+    AppContext, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState, Subscription,
+    UniformListScrollHandle, Window, px,
+};
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum PlaybackState {
+    #[default]
+    Idle,
+    Loading {
+        play_when_ready: bool,
+    },
+    Playing,
+    Paused,
+}
+
+impl PlaybackState {
+    const fn is_playing(self) -> bool {
+        matches!(self, Self::Playing)
+    }
+
+    const fn is_loading(self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Playing
+                | Self::Loading {
+                    play_when_ready: true
+                }
+        )
+    }
+
+    const fn is_stream_ready(self) -> bool {
+        matches!(self, Self::Playing | Self::Paused)
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum KeyboardRegion {
@@ -106,10 +144,11 @@ fn update_content_list(
             state.splice(0..1, 1);
         }
         if rows.len() > old_count {
-            state.splice(old_count + 1..old_count + 1, rows.len() - old_count);
+            let insert_at = old_count.saturating_add(1);
+            state.splice(insert_at..insert_at, rows.len().saturating_sub(old_count));
         }
     } else {
-        state.reset_with_uniform_height(1 + rows.len(), px(80.));
+        state.reset_with_uniform_height(rows.len().saturating_add(1), px(80.));
     }
 }
 
@@ -189,11 +228,8 @@ pub struct SoundCumulus {
     queue_index: usize,
     play_order: PlayOrder,
     waveform: Vec<u32>,
-    playing: bool,
+    playback: PlaybackState,
     position: f64,
-    player_loading: bool,
-    play_when_ready: bool,
-    stream_ready: bool,
     pending_seek: Option<u64>,
     play_generation: u64,
     #[cfg(target_os = "macos")]
@@ -206,14 +242,57 @@ pub struct SoundCumulus {
 }
 
 impl SoundCumulus {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let keyboard_focus = cx.focus_handle();
-        keyboard_focus.focus(window, cx);
-        let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Search for artists, tracks and more")
-        });
-        let search_subscription = cx.subscribe_in(
-            &search_input,
+    pub(super) const fn bump_request_generation(&mut self) -> u64 {
+        self.request_generation = self.request_generation.wrapping_add(1);
+        self.request_generation
+    }
+
+    pub(super) const fn bump_collection_generation(&mut self) -> u64 {
+        self.collection_generation = self.collection_generation.wrapping_add(1);
+        self.collection_generation
+    }
+
+    pub(super) const fn bump_play_generation(&mut self) -> u64 {
+        self.play_generation = self.play_generation.wrapping_add(1);
+        self.play_generation
+    }
+
+    pub(super) const fn bump_view_generation(&mut self) -> u64 {
+        self.view_generation = self.view_generation.wrapping_add(1);
+        self.view_generation
+    }
+
+    fn handle_search_focus(&mut self, cx: &mut Context<Self>) {
+        self.hide_keyboard_selection();
+        self.keyboard_region = KeyboardRegion::Content;
+        if self.page != Page::Search {
+            self.remember(cx);
+            self.page = Page::Search;
+            self.status = None;
+            self.bump_request_generation();
+            self.loading = false;
+            self.content_scroll.scroll_to(ListOffset::default());
+            let query = self.search_input.read(cx).value().trim().to_string();
+            if query.is_empty() {
+                self.tracks.clear();
+                self.search_users.clear();
+                self.search_playlists.clear();
+                self.title.clear();
+            } else {
+                self.submitted_query = query;
+                self.search(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn subscribe_search_input(
+        search_input: &Entity<InputState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe_in(
+            search_input,
             window,
             |this, _, event, window, cx| match event {
                 InputEvent::PressEnter { .. } => {
@@ -221,36 +300,21 @@ impl SoundCumulus {
                     this.keyboard_region = KeyboardRegion::Content;
                     this.keyboard_focus.focus(window, cx);
                 }
-                InputEvent::Focus => {
-                    this.hide_keyboard_selection();
-                    this.keyboard_region = KeyboardRegion::Content;
-                    if this.page != Page::Search {
-                        this.remember(cx);
-                        this.page = Page::Search;
-                        this.status = None;
-                        this.request_generation += 1;
-                        this.loading = false;
-                        this.content_scroll.scroll_to(ListOffset::default());
-                        let query = this.search_input.read(cx).value().trim().to_string();
-                        if !query.is_empty() {
-                            this.submitted_query = query;
-                            this.search(cx);
-                        } else {
-                            this.tracks.clear();
-                            this.search_users.clear();
-                            this.search_playlists.clear();
-                            this.title.clear();
-                        }
-                    }
-                    cx.notify();
-                }
+                InputEvent::Focus => this.handle_search_focus(cx),
                 _ => {}
             },
-        );
-        let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let detail_seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
+        )
+    }
+
+    fn subscribe_sliders(
+        seek_slider: &Entity<SliderState>,
+        detail_seek_slider: &Entity<SliderState>,
+        volume_slider: &Entity<SliderState>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> (Subscription, Subscription, Subscription) {
         let detail_seek_subscription =
-            cx.subscribe_in(&detail_seek_slider, window, |this, _, event, window, cx| {
+            cx.subscribe_in(detail_seek_slider, window, |this, _, event, window, cx| {
                 if let SliderEvent::Change(value) = event {
                     if let Some(track) = this.viewed_track.clone()
                         && !this.track_is_selected(&track)
@@ -262,6 +326,42 @@ impl SoundCumulus {
                         .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
                 }
             });
+        let volume_subscription = cx.subscribe_in(volume_slider, window, |this, _, event, _, _| {
+            if let SliderEvent::Change(value) = event {
+                #[cfg(target_os = "macos")]
+                this.player.set_volume(value.end());
+            }
+        });
+        let seek_subscription =
+            cx.subscribe_in(seek_slider, window, |this, _, event, window, cx| {
+                if let SliderEvent::Change(value) = event {
+                    this.seek_fraction(value.end(), cx);
+                    if this
+                        .viewed_track
+                        .as_ref()
+                        .is_some_and(|track| this.track_is_selected(track))
+                    {
+                        this.detail_seek_slider
+                            .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
+                    }
+                }
+            });
+        (
+            seek_subscription,
+            detail_seek_subscription,
+            volume_subscription,
+        )
+    }
+
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let keyboard_focus = cx.focus_handle();
+        keyboard_focus.focus(window, cx);
+        let search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Search for artists, tracks and more")
+        });
+        let search_subscription = Self::subscribe_search_input(&search_input, window, cx);
+        let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
+        let detail_seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
         let volume_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.)
@@ -269,26 +369,14 @@ impl SoundCumulus {
                 .step(0.01)
                 .default_value(0.8)
         });
-        let volume_subscription =
-            cx.subscribe_in(&volume_slider, window, |this, _, event, _, _| {
-                if let SliderEvent::Change(value) = event {
-                    #[cfg(target_os = "macos")]
-                    this.player.set_volume(value.end());
-                }
-            });
-        let subscription = cx.subscribe_in(&seek_slider, window, |this, _, event, window, cx| {
-            if let SliderEvent::Change(value) = event {
-                this.seek_fraction(value.end(), cx);
-                if this
-                    .viewed_track
-                    .as_ref()
-                    .is_some_and(|track| this.track_is_selected(track))
-                {
-                    this.detail_seek_slider
-                        .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
-                }
-            }
-        });
+        let (seek_subscription, detail_seek_subscription, volume_subscription) =
+            Self::subscribe_sliders(
+                &seek_slider,
+                &detail_seek_slider,
+                &volume_slider,
+                window,
+                cx,
+            );
         let content_subscription = cx.observe_self(|this, _| this.sync_content_rows());
         Self {
             keyboard_focus,
@@ -306,7 +394,7 @@ impl SoundCumulus {
             detail_seek_focus: cx.focus_handle(),
             comment_timeline: CommentTimeline::default(),
             timeline_epoch: std::time::Instant::now(),
-            _seek_subscription: subscription,
+            _seek_subscription: seek_subscription,
             volume_slider,
             _volume_subscription: volume_subscription,
             page: Page::Home,
@@ -348,11 +436,8 @@ impl SoundCumulus {
             queue_index: 0,
             play_order: PlayOrder::default(),
             waveform: Vec::new(),
-            playing: false,
+            playback: PlaybackState::Idle,
             position: 0.,
-            player_loading: false,
-            play_when_ready: false,
-            stream_ready: false,
             pending_seek: None,
             play_generation: 0,
             #[cfg(target_os = "macos")]
@@ -365,40 +450,7 @@ impl SoundCumulus {
         }
     }
 
-    fn sync_content_rows(&mut self) {
-        let revision = ContentRevision {
-            page: self.page.clone(),
-            library_tab: self.library_tab,
-            search_tab: self.search_tab,
-            artist_tab: self.artist_tab,
-            request_generation: self.request_generation,
-            view_generation: self.view_generation,
-            view_loading: self.view_loading,
-            loading: self.loading,
-            signed_in: self.user.is_some(),
-            status: self.status.clone(),
-            lengths: [
-                self.tracks.len(),
-                self.playlists.len(),
-                self.artist_playlists.len(),
-                self.following.len(),
-                self.search_users.len(),
-                self.search_playlists.len(),
-                self.viewed_comments.len(),
-            ],
-        };
-        if self.content_revision.as_ref() == Some(&revision) {
-            return;
-        }
-        if self.content_revision.as_ref().is_some_and(|previous| {
-            previous.page != revision.page
-                || previous.library_tab != revision.library_tab
-                || previous.search_tab != revision.search_tab
-                || previous.artist_tab != revision.artist_tab
-                || previous.request_generation != revision.request_generation
-        }) {
-            self.content_cursor = None;
-        }
+    fn build_content_rows(&self) -> Vec<ContentRow> {
         let mut rows = Vec::new();
         match &self.page {
             Page::Home if self.user.is_some() => {
@@ -462,6 +514,44 @@ impl SoundCumulus {
             Page::Track => rows.extend((0..self.viewed_comments.len()).map(ContentRow::Comment)),
             Page::Home => {}
         }
+        rows
+    }
+
+    fn sync_content_rows(&mut self) {
+        let revision = ContentRevision {
+            page: self.page.clone(),
+            library_tab: self.library_tab,
+            search_tab: self.search_tab,
+            artist_tab: self.artist_tab,
+            request_generation: self.request_generation,
+            view_generation: self.view_generation,
+            view_loading: self.view_loading,
+            loading: self.loading,
+            signed_in: self.user.is_some(),
+            status: self.status.clone(),
+            lengths: [
+                self.tracks.len(),
+                self.playlists.len(),
+                self.artist_playlists.len(),
+                self.following.len(),
+                self.search_users.len(),
+                self.search_playlists.len(),
+                self.viewed_comments.len(),
+            ],
+        };
+        if self.content_revision.as_ref() == Some(&revision) {
+            return;
+        }
+        if self.content_revision.as_ref().is_some_and(|previous| {
+            previous.page != revision.page
+                || previous.library_tab != revision.library_tab
+                || previous.search_tab != revision.search_tab
+                || previous.artist_tab != revision.artist_tab
+                || previous.request_generation != revision.request_generation
+        }) {
+            self.content_cursor = None;
+        }
+        let rows = self.build_content_rows();
         update_content_list(
             &self.content_scroll,
             self.content_revision.as_ref(),
@@ -524,7 +614,7 @@ mod tests {
         assert_eq!(state.logical_scroll_top().offset_in_item, px(12.));
 
         let mut new_request = appended.clone();
-        new_request.request_generation += 1;
+        new_request.request_generation = new_request.request_generation.wrapping_add(1);
         update_content_list(&state, Some(&appended), &new_request, &more, &original);
         assert_eq!(state.item_count(), 151);
         assert_eq!(state.logical_scroll_top().item_ix, 0);

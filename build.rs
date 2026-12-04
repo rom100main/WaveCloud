@@ -1,13 +1,15 @@
-fn main() {
-    #[cfg(target_os = "windows")]
-    {
-        println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.ico");
-        println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.rc");
-        embed_resource::compile(
-            "packaging/icons/soundcumulus.rc",
-            embed_resource::ParamsIncludeDirs(["."]),
-        )
-        .manifest_required()
-        .expect("Failed to embed Windows application icon");
-    }
+#[cfg(target_os = "windows")]
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.ico");
+    println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.rc");
+    embed_resource::compile(
+        "packaging/icons/soundcumulus.rc",
+        embed_resource::ParamsIncludeDirs(["."]),
+    )
+    .manifest_required()
+    .map_err(|error| format!("Failed to embed Windows application icon: {error:?}"))?;
+    Ok(())
 }
+
+#[cfg(not(target_os = "windows"))]
+const fn main() {}

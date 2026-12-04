@@ -2,17 +2,19 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants};
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::*;
+use gpui_kit::{
+    App, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels, SharedString, Styled,
+    black, div, img,
+};
 
 pub(super) fn count(value: Option<u64>) -> String {
-    value
-        .map(|number| number.to_string())
-        .unwrap_or_else(|| "—".into())
+    value.map_or_else(|| "—".into(), |number| number.to_string())
 }
 pub(super) fn time(value: Option<u64>) -> String {
-    value
-        .map(|ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60))
-        .unwrap_or_else(|| "—".into())
+    value.map_or_else(
+        || "—".into(),
+        |ms| format!("{}:{:02}", ms / 60_000, ms / 1000 % 60),
+    )
 }
 
 pub(super) fn left_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
@@ -67,22 +69,26 @@ pub(super) fn artwork_button(
     label: String,
     cx: &App,
 ) -> Button {
-    let image = match url {
-        Some(url) => img(SharedString::from(url.to_owned()))
-            .size_12()
-            .rounded_md()
-            .into_any_element(),
-        None => div()
-            .size_12()
-            .rounded_md()
-            .bg(cx.theme().muted)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(cx.theme().muted_foreground)
-            .child("♫")
-            .into_any_element(),
-    };
+    let image = url.map_or_else(
+        || {
+            div()
+                .size_12()
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child("♫")
+                .into_any_element()
+        },
+        |url| {
+            img(SharedString::from(url.to_owned()))
+                .size_12()
+                .rounded_md()
+                .into_any_element()
+        },
+    );
     Button::new(id)
         .ghost()
         .p_0()
@@ -102,22 +108,26 @@ pub(super) fn playback_artwork(
 ) -> Button {
     let id = id.into();
     let group = SharedString::from(format!("artwork-{id:?}"));
-    let image = match url {
-        Some(url) => img(SharedString::from(url.to_owned()))
-            .size(size)
-            .rounded_md()
-            .into_any_element(),
-        None => div()
-            .size(size)
-            .rounded_md()
-            .bg(cx.theme().muted)
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(cx.theme().muted_foreground)
-            .child("♫")
-            .into_any_element(),
-    };
+    let image = url.map_or_else(
+        || {
+            div()
+                .size(size)
+                .rounded_md()
+                .bg(cx.theme().muted)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(cx.theme().muted_foreground)
+                .child("♫")
+                .into_any_element()
+        },
+        |url| {
+            img(SharedString::from(url.to_owned()))
+                .size(size)
+                .rounded_md()
+                .into_any_element()
+        },
+    );
     Button::new(id)
         .ghost()
         .p_0()

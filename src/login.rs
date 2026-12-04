@@ -1,4 +1,4 @@
-//! The SoundCloud sign-in page is hosted by WebKit on macOS.
+//! The `SoundCloud` sign-in page is hosted by `WebKit` on macOS.
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::{Context, NativeView, Window};
 use objc2::{
@@ -43,7 +43,7 @@ impl LoginView {
             let store_for_callback = cookie_store.clone();
             let completion = block2::RcBlock::new(
                 move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
-                    for cookie in cookies.as_ref().iter() {
+                    for cookie in cookies.as_ref() {
                         let domain = cookie.domain().to_string();
                         if domain == "soundcloud.com" || domain.ends_with(".soundcloud.com") {
                             let _: () = msg_send![&*store_for_callback, deleteCookie: &*cookie, completionHandler: std::ptr::null::<AnyObject>()];
@@ -65,7 +65,7 @@ impl LoginView {
             let completion =
                 block2::RcBlock::new(move |cookies: NonNull<NSArray<NSHTTPCookie>>| {
                     let cookies = cookies.as_ref();
-                    for cookie in cookies.iter() {
+                    for cookie in cookies {
                         let domain = cookie.domain().to_string();
                         if cookie.name().to_string() == "oauth_token"
                             && (domain == "soundcloud.com" || domain == ".soundcloud.com")

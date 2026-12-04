@@ -1,6 +1,6 @@
 use super::{NavigationSnapshot, Page, SoundCumulus};
 use crate::api::{self, Playlist, Track, User};
-use gpui_kit::*;
+use gpui_kit::{App, Context, ListOffset, Window};
 
 impl SoundCumulus {
     fn snapshot(&self, cx: &App) -> NavigationSnapshot {
@@ -54,7 +54,7 @@ impl SoundCumulus {
         } else {
             self.back_stack.push(current);
         }
-        self.request_generation += 1;
+        self.bump_request_generation();
         self.page = target.page;
         self.library_tab = target.library_tab;
         self.search_tab = target.search_tab;
@@ -80,14 +80,14 @@ impl SoundCumulus {
         if target.loading {
             match self.page.clone() {
                 Page::Home | Page::Feed => {
-                    self.load_tracks("Feed".into(), |token| api::feed(&token), cx)
+                    self.load_tracks("Feed".into(), |token| api::feed(&token), cx);
                 }
                 Page::Search => self.search(cx),
                 Page::Library if self.library_tab == "Favorites" => {
                     self.load_favorites(cx);
                 }
                 Page::Library if self.library_tab == "History" => {
-                    self.load_tracks("History".into(), |token| api::history(&token), cx)
+                    self.load_tracks("History".into(), |token| api::history(&token), cx);
                 }
                 Page::Library if self.library_tab == "Following" => self.load_following(cx),
                 Page::Artist(_) => self.select_artist_tab(self.artist_tab, cx),
@@ -115,7 +115,7 @@ impl SoundCumulus {
 
     pub(super) fn open_artist(&mut self, user: User, cx: &mut Context<Self>) {
         self.remember(cx);
-        self.page = Page::Artist(user.clone());
+        self.page = Page::Artist(user);
         self.content_scroll.scroll_to(ListOffset::default());
         self.select_artist_tab("All", cx);
     }
@@ -135,24 +135,24 @@ impl SoundCumulus {
             return;
         }
         self.remember(cx);
-        self.page = page.clone();
+        self.page = page;
         self.content_scroll.scroll_to(ListOffset::default());
         self.status = None;
-        self.request_generation += 1;
+        self.bump_request_generation();
         self.loading = false;
-        if page == Page::Feed || (page == Page::Home && self.user.is_some()) {
+        if self.page == Page::Feed || (self.page == Page::Home && self.user.is_some()) {
             self.load_tracks("Feed".into(), |token| api::feed(&token), cx);
         }
-        if page == Page::Search && !self.search_input.read(cx).value().trim().is_empty() {
+        if self.page == Page::Search && !self.search_input.read(cx).value().trim().is_empty() {
             self.search(cx);
         }
-        if page == Page::Library && self.library_tab == "History" {
+        if self.page == Page::Library && self.library_tab == "History" {
             self.load_tracks("History".into(), |token| api::history(&token), cx);
         }
-        if page == Page::Library && self.library_tab == "Following" {
+        if self.page == Page::Library && self.library_tab == "Following" {
             self.load_following(cx);
         }
-        if page == Page::Library && self.library_tab == "Favorites" {
+        if self.page == Page::Library && self.library_tab == "Favorites" {
             self.load_favorites(cx);
         }
         cx.notify();
@@ -165,7 +165,7 @@ impl SoundCumulus {
         self.library_tab = tab;
         self.status = None;
         self.tracks.clear();
-        self.request_generation += 1;
+        self.bump_request_generation();
         self.loading = false;
         if tab == "Favorites" {
             self.load_favorites(cx);
