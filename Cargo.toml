@@ -2,18 +2,43 @@
 name = "SoundCumulus"
 version = "0.1.0"
 edition = "2024"
+description = "A desktop SoundCloud client."
 license = "MIT"
 repository = "https://github.com/rom100main/SoundCumulus"
 publish = false
 
+[[bin]]
+name = "soundcumulus"
+path = "src/main.rs"
+
+[package.metadata.packager]
+name = "soundcumulus"
+product-name = "SoundCumulus"
+identifier = "local.soundcumulus.preview"
+category = "Music"
+binaries = [{ path = "soundcumulus", main = true }]
+icons = ["packaging/icons/soundcumulus.png", "packaging/icons/soundcumulus.icns"]
+resources = [{ src = "THIRD-PARTY-NOTICES.md", target = "Licenses/THIRD-PARTY-NOTICES.md" }]
+formats = ["appimage", "dmg", "nsis"]
+
+[package.metadata.packager.nsis]
+installMode = "currentUser"
+installer-icon = "packaging/icons/soundcumulus.ico"
+
+[package.metadata.packager.deb]
+desktop-template = "packaging/soundcumulus.desktop"
+
+[package.metadata.packager.macos]
+signing-identity = "-"
+
 [dependencies]
 conv = "0.3.3"
 dirs = "7.0.0"
+fastrand = "2.5.0"
 futures = "0.3.34"
 gpui-kit = "0.11.0"
 gpui-pre-reqwest-client = "0.3.14"
 gpui-webview = "0.11.0"
-rand = "0.10.4"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "json", "query", "rustls"] }
 rodio = { version = "0.23.0", default-features = false, features = ["playback", "mp3", "mp4", "vorbis"] }
 serde = { version = "1.0.229", features = ["derive"] }
