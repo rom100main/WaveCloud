@@ -1,55 +1,38 @@
 # SoundCumulus
 
-A dark desktop SoundCloud client built with Rust and GPUI Kit.
+A minimal dark desktop SoundCloud client built with Rust and GPUI Kit.
 
-## Run
+SoundCumulus lets you browse your SoundCloud feed, search tracks, artists, and playlists, explore your library, and listen with a SoundCloud-style waveform player and timed comments. 
 
-Install the Rust toolchain in `rust-toolchain.toml`, then run `scripts/build-app.sh` on macOS and open `target/SoundCumulus.app`. You can also use `cargo run` during development.
-Sign in in the embedded SoundCloud window. SoundCumulus uses the resulting web
-session to load your library and play tracks; you do not need to obtain an API
-token. WebKit maintains its normal website data for this app, so a session can be
-restored on subsequent launches.
+## Features
 
-Browse your feed, search tracks, artists and playlists, open library collections,
-select a track to play it and see its comments, and use the queue and seek control
-at the bottom. Artist pages include tracks, popular tracks, albums, playlists and
-reposts. Search and feed currently show the first page of results; favorites, history, followed artists, playlists, and artist tracks load their available pages.
+- Embedded SoundCloud web sign-in with persistent per-app session storage (no API token setup required)
+- Feed, global search (tracks, artists, and playlists), and full library views (Favorites, Playlists, Albums, Stations, Following, and History)
+- Artist pages with All, Popular tracks, Tracks, Albums, Playlists, and Reposts tabs
+- Waveform seek bar with live timed comment popups and expandable track detail view with full comments
+- Current playlist queue sidebar with shuffle, repeat modes (off, queue, one), and playback history
+- Keyboard navigation across the sidebar, content list, queue, and playback controls
 
-SoundCumulus uses SoundCloud's web endpoints in the manner of Nuage. These are not
-its documented public API and can change without notice. Sign-in and audio playback
-currently require macOS (WebKit and AVFoundation). Unavailable, restricted or
-region-blocked tracks can fail to play.
+## Download
 
-## Packaging
+Download SoundCumulus from [GitHub Releases](https://github.com/rom100main/SoundCumulus/releases).
 
-Packaging follows Datalith's approach: `cargo-packager` produces a macOS app and
-DMG, a Windows per-user NSIS installer, and a Linux AppImage. The **Build packages**
-GitHub Actions workflow can be run manually to build x86-64 and ARM64 artifacts on native
-runners; it uploads artifacts to the workflow run and does not publish releases.
+## Support
 
-To package locally, install [cargo-packager 0.11.8](https://github.com/crabnebula-dev/cargo-packager)
-and build on the target operating system. Install it with
-`cargo install cargo-packager --version 0.11.8 --locked`. Python 3.11 or later is
-also required (`python` may be needed instead of `python3` on Windows).
-Replace the target and
-format below with the native Rust target and `app,dmg` (macOS), `nsis` (Windows),
-or `appimage` (Linux):
+For bug reports and feature requests, [open an issue on GitHub](https://github.com/rom100main/SoundCumulus/issues).
 
-```sh
-cargo build --locked --release --target <target>
-python3 scripts/prepare-package.py --target <target>
-cargo packager --config target/<target>/release/packager.json --target <target> --formats <format>
-```
+## Changelog
 
-On Linux, install the build dependencies in
-`scripts/install-linux-build-dependencies.sh` first.
+See [CHANGELOG.md](CHANGELOG.md) for a list of notable changes.
 
-The macOS bundle keeps the existing `local.soundcumulus.preview` identifier so
-that WebKit can reuse its sign-in data. macOS builds are ad-hoc signed by
-default; public macOS distribution requires Developer ID signing and
-notarization. Set `APPLE_SIGNING_IDENTITY` to a Developer ID identity and
-provide cargo-packager's Apple notarization credentials to produce a notarized
-bundle. Windows builds are unsigned; Windows
-installers need a signing certificate to establish publisher identity. The
-icons can be regenerated with `python3 scripts/generate-icons.py` and Pillow.
-Sign-in and playback still require macOS, including in packaged builds.
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, packaging instructions, and project guidelines.
+
+## Licensing
+
+SoundCumulus's original source code and artwork are licensed under the [MIT License](LICENSE).
+Release binaries are also conveyed under the MIT License.
+Third-party dependencies and bundled assets retain their own licenses, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+
+For the full scope map, see [LICENSING.md](LICENSING.md).
