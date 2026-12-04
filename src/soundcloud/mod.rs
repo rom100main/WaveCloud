@@ -1,11 +1,12 @@
-pub mod client;
-pub mod types;
+//! `SoundCloud` API client, async HTTP transport seam, and domain types.
+mod client;
+pub mod transport;
+mod types;
 
-pub use client::{
-    artist_playlists, artist_stream, artist_tracks, audio_http_client, comments, favorites_pages,
-    feed, following, history, http_client, me, playlist, playlists, record_play,
-    resolve_transcoding, search, search_playlists, search_users, send_checked, stream_candidates,
-    waveform,
+pub use client::{PageLimit, RetryPolicy, SoundCloudClient, stream_candidates, validate_media_url};
+pub use transport::{
+    ByteStream, FakeTransport, HttpBody, HttpRequest, HttpResponse, HttpTransport, RecordedRequest,
+    ReqwestTransport, TransportError, is_safe_https_domain_url,
 };
 pub use types::{
     ApiError, AudioStream, Comment, OAuthToken, Playlist, PlaylistId, PlaylistKind, QueueEntry,

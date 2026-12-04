@@ -14,7 +14,10 @@ pub use keyboard::init_shortcuts;
 use crate::audio::{PlayOrder, Player};
 use crate::auth::LoginView;
 use crate::comment_timeline::CommentTimeline;
-use crate::soundcloud::{Comment, OAuthToken, Playlist, PlaylistId, PlaylistKind, Track, User};
+use crate::soundcloud::{
+    Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, PlaylistKind, SoundCloudClient,
+    Track, TransportError, TransportErrorKind, User,
+};
 use gpui_kit::component::{
     input::{InputEvent, InputState},
     slider::{SliderEvent, SliderState},
@@ -444,6 +447,14 @@ pub struct SoundCumulus {
     content_revision: Option<ContentRevision>,
     _content_subscription: Subscription,
     _focus_lost_subscription: Subscription,
+    client: SoundCloudClient,
+    browse_task: Option<Task<()>>,
+    details_task: Option<Task<()>>,
+    collection_task: Option<Task<()>>,
+    play_task: Option<Task<()>>,
+    play_details_task: Option<Task<()>>,
+    play_history_task: Option<Task<()>>,
+    auth_task: Option<Task<()>>,
     login: Option<LoginView>,
     login_poll_task: Option<Task<()>>,
     search_input: Entity<InputState>,
@@ -492,6 +503,7 @@ impl SoundCumulus {
             self.browse.page = Page::Search;
             self.session.status = None;
             self.request_generation.bump();
+            self.browse_task = None;
             self.browse.loading = false;
             self.content_scroll.scroll_to(ListOffset::default());
             let query = self.search_input.read(cx).value().trim().to_string();
@@ -567,6 +579,24 @@ impl SoundCumulus {
     }
 
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let client = SoundCloudClient::default_live().unwrap_or_else(|error| {
+            let message = error.to_string();
+            let fallback = FakeTransport::with_handler(move |_| {
+                Err(TransportError::new(
+                    TransportErrorKind::Other,
+                    message.clone(),
+                ))
+            });
+            SoundCloudClient::new(std::sync::Arc::new(fallback))
+        });
+        Self::new_with_client(client, window, cx)
+    }
+
+    pub fn new_with_client(
+        client: SoundCloudClient,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let keyboard_focus = cx.focus_handle();
         keyboard_focus.focus(window, cx);
         let search_input = cx.new(|cx| {
@@ -614,6 +644,14 @@ impl SoundCumulus {
             content_revision: None,
             _content_subscription: content_subscription,
             _focus_lost_subscription: focus_lost_subscription,
+            client,
+            browse_task: None,
+            details_task: None,
+            collection_task: None,
+            play_task: None,
+            play_details_task: None,
+            play_history_task: None,
+            auth_task: None,
             login: None,
             login_poll_task: None,
             search_input,

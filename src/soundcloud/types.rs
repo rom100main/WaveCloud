@@ -83,6 +83,12 @@ impl From<String> for OAuthToken {
     }
 }
 
+impl From<&str> for OAuthToken {
+    fn from(value: &str) -> Self {
+        Self(Arc::from(value))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportErrorKind {
     Offline,
@@ -185,6 +191,35 @@ pub struct Transcoding {
     pub mime_type: String,
 }
 
+impl Transcoding {
+    #[must_use]
+    pub fn is_supported(&self) -> bool {
+        let mime = self.mime_type.to_ascii_lowercase();
+        !mime.contains("opus")
+    }
+
+    #[must_use]
+    pub fn priority_key(&self) -> (u8, u8, u8) {
+        let proto = match self.protocol {
+            StreamProtocol::Progressive => 0,
+            StreamProtocol::Hls => 1,
+        };
+        let mime = self.mime_type.to_ascii_lowercase();
+        let codec = if mime.contains("mp4") || mime.contains("aac") {
+            0
+        } else if mime.contains("mpeg") || mime.contains("mp3") {
+            1
+        } else {
+            2
+        };
+        let quality = match self.quality {
+            StreamQuality::High => 0,
+            StreamQuality::Standard => 1,
+        };
+        (proto, codec, quality)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Track {
     pub id: TrackId,
@@ -213,6 +248,15 @@ impl Track {
         } else {
             self.urn.clone()
         }
+    }
+
+    #[must_use]
+    pub fn hydration_numeric_id(&self) -> Option<u64> {
+        self.numeric_id.or_else(|| {
+            self.urn
+                .strip_prefix("soundcloud:tracks:")
+                .and_then(|tail| tail.parse::<u64>().ok())
+        })
     }
 }
 
@@ -248,7 +292,7 @@ pub struct Comment {
     pub timestamp: Option<u64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AudioStream {
     pub url: String,
     pub protocol: StreamProtocol,

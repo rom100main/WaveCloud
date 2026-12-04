@@ -3,11 +3,17 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
+use futures::StreamExt as _;
+use url::Url;
+
 use super::PlayerError;
-use crate::soundcloud::{self, AudioStream, OAuthToken, StreamProtocol, Track};
+use crate::soundcloud::{
+    self, ApiError, AudioStream, ByteStream, HttpRequest, HttpResponse, HttpTransport, OAuthToken,
+    SoundCloudClient, StreamProtocol, Track,
+};
 
 const PREBUFFER_BYTES: usize = 64 * 1024;
-const CHUNK_BYTES: usize = 32 * 1024;
+const PLAYLIST_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone, PartialEq, Eq)]
 enum StreamState {
@@ -152,21 +158,33 @@ impl Seek for StreamingReader {
     }
 }
 
-fn fetch_audio(url: &str) -> Result<reqwest::blocking::Response, PlayerError> {
-    Ok(soundcloud::send_checked(
-        soundcloud::audio_http_client()?.get(url),
-    )?)
-}
-
-fn fetch_playlist(url: &str) -> Result<reqwest::blocking::Response, PlayerError> {
-    Ok(soundcloud::send_checked(
-        soundcloud::http_client()?.get(url),
-    )?)
+async fn fetch_checked(
+    transport: &Arc<dyn HttpTransport>,
+    url: &str,
+    timeout: Option<Duration>,
+) -> Result<HttpResponse, PlayerError> {
+    let parsed = Url::parse(url).map_err(|_| PlayerError::PlaylistParse("invalid URL"))?;
+    let mut request = HttpRequest::get(parsed);
+    if let Some(t) = timeout {
+        request = request.with_timeout(t);
+    }
+    let response = transport.send(request).await.map_err(ApiError::from)?;
+    if !(200..300).contains(&response.status) {
+        return Err(PlayerError::Api(match response.status {
+            401 => ApiError::Unauthorized,
+            403 => ApiError::Forbidden,
+            404 => ApiError::NotFound,
+            429 => ApiError::RateLimited {
+                retry_after: response.retry_after,
+            },
+            other => ApiError::HttpStatus(other),
+        }));
+    }
+    Ok(response)
 }
 
 fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), PlayerError> {
-    let base =
-        reqwest::Url::parse(base_url).map_err(|_| PlayerError::PlaylistParse("invalid URL"))?;
+    let base = Url::parse(base_url).map_err(|_| PlayerError::PlaylistParse("invalid URL"))?;
     let mut is_master = false;
     let mut urls = Vec::new();
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -198,12 +216,19 @@ fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), PlayerE
     Ok((is_master, urls))
 }
 
-fn fetch_m3u8(url: &str) -> Result<(bool, Vec<String>), PlayerError> {
-    let response = fetch_playlist(url)?;
-    let final_url = response.url().as_str().to_owned();
-    let body = response
-        .text()
+async fn fetch_m3u8(
+    transport: &Arc<dyn HttpTransport>,
+    url: &str,
+) -> Result<(bool, Vec<String>), PlayerError> {
+    let response = fetch_checked(transport, url, Some(PLAYLIST_FETCH_TIMEOUT)).await?;
+    let final_url = response.final_url.as_str().to_owned();
+    let bytes = response
+        .body
+        .into_bytes()
+        .await
         .map_err(|_| PlayerError::PlaylistParse("unreadable playlist"))?;
+    let body = String::from_utf8(bytes.to_vec())
+        .map_err(|_| PlayerError::PlaylistParse("non-utf8 playlist"))?;
     parse_m3u8(&final_url, &body)
 }
 
@@ -229,21 +254,25 @@ fn build_decoder(
         .map_err(|error| PlayerError::UnsupportedFormat(error.to_string()))
 }
 
-fn start_stream(
+async fn start_stream_async(
     total_len: Option<u64>,
     mime_type: &str,
-    mut next_chunk: impl FnMut() -> Result<Option<Vec<u8>>, PlayerError> + Send + 'static,
+    mut chunks: ByteStream,
 ) -> Result<PreparedStream, PlayerError> {
     let buffer = SharedBuffer::new(total_len);
     let mut prebuffered = 0_usize;
     let mut eof = false;
     while prebuffered < PREBUFFER_BYTES {
-        if let Some(chunk) = next_chunk()? {
-            prebuffered = prebuffered.saturating_add(chunk.len());
-            let _ = buffer.push(&chunk);
-        } else {
-            eof = true;
-            break;
+        match chunks.next().await {
+            Some(Ok(chunk)) => {
+                prebuffered = prebuffered.saturating_add(chunk.len());
+                let _ = buffer.push(&chunk);
+            }
+            Some(Err(err)) => return Err(PlayerError::Api(err.into())),
+            None => {
+                eof = true;
+                break;
+            }
         }
     }
     if eof {
@@ -254,15 +283,15 @@ fn start_stream(
             .name("soundcumulus-audio".into())
             .spawn(move || {
                 while worker.status() == StreamState::Active {
-                    match next_chunk() {
-                        Ok(Some(chunk)) if worker.push(&chunk) => {}
-                        Ok(Some(_)) => return,
-                        Ok(None) => {
+                    match futures::executor::block_on(chunks.next()) {
+                        Some(Ok(chunk)) if worker.push(&chunk) => {}
+                        Some(Ok(_)) => return,
+                        None => {
                             worker.set_status(StreamState::Eof);
                             return;
                         }
-                        Err(err) => {
-                            worker.set_status(StreamState::Failed(err));
+                        Some(Err(err)) => {
+                            worker.set_status(StreamState::Failed(PlayerError::Api(err.into())));
                             return;
                         }
                     }
@@ -290,43 +319,42 @@ fn start_stream(
     })
 }
 
-fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, PlayerError> {
+async fn prepare_stream(
+    transport: &Arc<dyn HttpTransport>,
+    stream: &AudioStream,
+) -> Result<PreparedStream, PlayerError> {
     if stream.protocol == StreamProtocol::Hls {
-        let (is_master, mut urls) = fetch_m3u8(&stream.url)?;
+        let (is_master, mut urls) = fetch_m3u8(transport, &stream.url).await?;
         if is_master {
             let first = urls
                 .first()
                 .ok_or(PlayerError::PlaylistParse("no playable variants"))?;
-            urls = fetch_m3u8(first)?.1;
+            urls = fetch_m3u8(transport, first).await?.1;
         }
         if urls.is_empty() {
             return Err(PlayerError::PlaylistParse("no segments"));
         }
-        let mut segments = urls.into_iter();
-        return start_stream(None, &stream.mime_type, move || {
-            let Some(segment_url) = segments.next() else {
-                return Ok(None);
-            };
-            let bytes = fetch_playlist(&segment_url)?
-                .bytes()
-                .map(|b| b.to_vec())
-                .map_err(|_| PlayerError::StreamInterrupted)?;
-            Ok(Some(bytes))
-        });
+        let seg_transport = Arc::clone(transport);
+        let seg_stream: ByteStream = Box::pin(futures::stream::unfold(
+            (urls.into_iter(), seg_transport),
+            |(mut iter, transport)| async move {
+                let url = iter.next()?;
+                let result =
+                    match fetch_checked(&transport, &url, Some(PLAYLIST_FETCH_TIMEOUT)).await {
+                        Ok(resp) => resp.body.into_bytes().await,
+                        Err(err) => Err(soundcloud::TransportError::new(
+                            soundcloud::TransportErrorKind::Other,
+                            err.to_string(),
+                        )),
+                    };
+                Some((result, (iter, transport)))
+            },
+        ));
+        return start_stream_async(None, &stream.mime_type, seg_stream).await;
     }
-    let mut response = fetch_audio(&stream.url)?;
-    let total_len = response.content_length();
-    start_stream(total_len, &stream.mime_type, move || {
-        let mut chunk = vec![0_u8; CHUNK_BYTES];
-        let read = response
-            .read(&mut chunk)
-            .map_err(|_| PlayerError::StreamInterrupted)?;
-        if read == 0 {
-            return Ok(None);
-        }
-        chunk.truncate(read);
-        Ok(Some(chunk))
-    })
+    let response = fetch_checked(transport, &stream.url, None).await?;
+    let total_len = response.content_length;
+    start_stream_async(total_len, &stream.mime_type, response.body.into_stream()).await
 }
 
 pub struct PreparedStream {
@@ -345,13 +373,15 @@ impl PreparedStream {
 ///
 /// # Errors
 /// Returns [`PlayerError`] if no candidate transcoding can be resolved or decoded.
-pub fn prepare_track_stream(
+pub async fn prepare_track_stream(
+    client: &SoundCloudClient,
     token: &OAuthToken,
     track: &Track,
 ) -> Result<PreparedStream, PlayerError> {
-    let mut last_error = PlayerError::Api(soundcloud::ApiError::NoPlayableStream);
+    let transport = client.transport();
+    let mut last_error = PlayerError::Api(ApiError::NoPlayableStream);
     for candidate in soundcloud::stream_candidates(track)? {
-        let stream = match soundcloud::resolve_transcoding(token, track, candidate) {
+        let stream = match client.resolve_transcoding(token, track, candidate).await {
             Ok(stream) => stream,
             Err(api_err) => {
                 if !api_err.is_candidate_fallback_eligible() {
@@ -361,7 +391,7 @@ pub fn prepare_track_stream(
                 continue;
             }
         };
-        match prepare_stream(&stream) {
+        match prepare_stream(&transport, &stream).await {
             Ok(prepared) => return Ok(prepared),
             Err(error) => {
                 if let PlayerError::Api(ref api_err) = error

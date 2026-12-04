@@ -1,5 +1,5 @@
 use super::{ArtistTab, LibraryTab, NavigationSnapshot, Page, SoundCumulus};
-use crate::soundcloud::{self, Playlist, Track, User};
+use crate::soundcloud::{Playlist, Track, User};
 use gpui_kit::{App, Context, ListOffset, Window};
 
 impl SoundCumulus {
@@ -27,7 +27,11 @@ impl SoundCumulus {
             LibraryTab::Favorites => self.load_favorites(cx),
             LibraryTab::Following => self.load_following(cx),
             LibraryTab::History => {
-                self.load_tracks("History".into(), |token| soundcloud::history(&token), cx);
+                self.load_tracks(
+                    "History".into(),
+                    |client, token| async move { client.history(&token).await },
+                    cx,
+                );
             }
             LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Stations => {}
         }
@@ -35,10 +39,16 @@ impl SoundCumulus {
 
     fn load_current_page(&mut self, reload_collections: bool, cx: &mut Context<Self>) {
         match self.browse.page.clone() {
-            Page::Feed => self.load_tracks("Feed".into(), |token| soundcloud::feed(&token), cx),
-            Page::Home if self.session.user.is_some() => {
-                self.load_tracks("Feed".into(), |token| soundcloud::feed(&token), cx);
-            }
+            Page::Feed => self.load_tracks(
+                "Feed".into(),
+                |client, token| async move { client.feed(&token).await },
+                cx,
+            ),
+            Page::Home if self.session.user.is_some() => self.load_tracks(
+                "Feed".into(),
+                |client, token| async move { client.feed(&token).await },
+                cx,
+            ),
             Page::Search
                 if reload_collections || !self.search_input.read(cx).value().trim().is_empty() =>
             {
@@ -48,11 +58,15 @@ impl SoundCumulus {
             Page::Artist(_) if reload_collections => {
                 self.select_artist_tab(self.browse.artist_tab, cx);
             }
-            Page::Playlist(id) if reload_collections => self.load_tracks(
-                self.browse.title.clone(),
-                move |token| soundcloud::playlist(&token, &id).map(|playlist| playlist.tracks),
-                cx,
-            ),
+            Page::Playlist(id) if reload_collections => {
+                self.load_tracks(
+                    self.browse.title.clone(),
+                    move |client, token| async move {
+                        client.playlist(&token, &id).await.map(|p| p.tracks)
+                    },
+                    cx,
+                );
+            }
             _ => {}
         }
     }
@@ -78,6 +92,7 @@ impl SoundCumulus {
             self.session.back_stack.push(current);
         }
         self.request_generation.bump();
+        self.browse_task = None;
         let reload = target.browse.loading;
         let viewed_track = target.browse.page.viewed_track().cloned();
         self.browse = target.browse;
@@ -103,7 +118,9 @@ impl SoundCumulus {
         self.content_scroll.scroll_to(ListOffset::default());
         self.load_tracks(
             playlist.title,
-            move |token| soundcloud::playlist(&token, &id).map(|p| p.tracks),
+            move |client, token| async move {
+                client.playlist(&token, &id).await.map(|p| p.tracks)
+            },
             cx,
         );
     }
@@ -134,6 +151,7 @@ impl SoundCumulus {
         self.content_scroll.scroll_to(ListOffset::default());
         self.session.status = None;
         self.request_generation.bump();
+        self.browse_task = None;
         self.browse.loading = false;
         self.load_current_page(false, cx);
         cx.notify();
@@ -147,6 +165,7 @@ impl SoundCumulus {
         self.session.status = None;
         self.browse.tracks.clear();
         self.request_generation.bump();
+        self.browse_task = None;
         self.browse.loading = false;
         self.load_library_tab(cx);
         cx.notify();

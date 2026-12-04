@@ -1,7 +1,7 @@
 use super::catalog::dedup_by_key;
 use super::{BrowseState, SessionState, SoundCumulus};
 use crate::auth::LoginView;
-use crate::soundcloud::{self, ApiError, OAuthToken};
+use crate::soundcloud::{ApiError, OAuthToken};
 use gpui_kit::{Context, Window};
 
 impl SoundCumulus {
@@ -49,14 +49,15 @@ impl SoundCumulus {
         self.browse.loading = true;
         self.session.status = None;
         cx.notify();
-        Self::spawn_bg(
-            cx,
-            move || {
-                let user = soundcloud::me(&token)?;
-                let playlists = soundcloud::playlists(&token)?;
+        let client = self.client.clone();
+        self.auth_task = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let user = client.current_user(&token).await?;
+                let playlists = client.playlists(&token).await?;
                 Ok::<_, ApiError>((token, user, playlists))
-            },
-            move |this, result, cx| {
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
                 if this.auth_generation != generation {
                     return;
                 }
@@ -68,17 +69,28 @@ impl SoundCumulus {
                         dedup_by_key(&mut playlists, |p| p.id.clone());
                         this.session.playlists = playlists;
                         this.session.status = None;
-                        this.load_tracks("Your feed".into(), |token| soundcloud::feed(&token), cx);
+                        this.load_tracks(
+                            "Your feed".into(),
+                            |client, token| async move { client.feed(&token).await },
+                            cx,
+                        );
                     }
                     Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
-            },
-        );
+            });
+        }));
     }
 
     pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.login_poll_task = None;
+        self.auth_task = None;
+        self.browse_task = None;
+        self.details_task = None;
+        self.collection_task = None;
+        self.play_task = None;
+        self.play_details_task = None;
+        self.play_history_task = None;
         self.login = None;
         LoginView::clear_session(window, cx);
         self.player.stop();

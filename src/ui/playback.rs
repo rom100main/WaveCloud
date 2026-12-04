@@ -1,7 +1,7 @@
 use super::catalog::fetch_track_details;
 use super::{Generation, LibraryTab, Page, PlaybackState, SoundCumulus};
 use crate::audio::{self, PlayerError, PreparedStream};
-use crate::soundcloud::{self, OAuthToken, PlaylistId, Track};
+use crate::soundcloud::{OAuthToken, PlaylistId, Track};
 use conv::{ConvUtil as _, FloatError, UnwrapOrInf as _};
 use gpui_kit::{Context, Window};
 
@@ -27,6 +27,7 @@ pub(super) fn clamped_ratio_f32(numerator: f64, denominator: f64) -> f32 {
 impl SoundCumulus {
     pub(super) fn cancel_pending_collection(&mut self) {
         self.collection_generation.bump();
+        self.collection_task = None;
         self.session.pending_collection = None;
     }
 
@@ -104,10 +105,10 @@ impl SoundCumulus {
         let playlist_id = id.clone();
         self.session.pending_collection = Some(playlist_id.clone());
         self.session.status = None;
-        Self::spawn_bg(
-            cx,
-            move || soundcloud::playlist(&token, &playlist_id),
-            move |this, result, cx| {
+        let client = self.client.clone();
+        self.collection_task = Some(cx.spawn(async move |this, cx| {
+            let result = client.playlist(&token, &playlist_id).await;
+            let _ = this.update(cx, |this, cx| {
                 if this.collection_generation != generation {
                     return;
                 }
@@ -129,8 +130,8 @@ impl SoundCumulus {
                     Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
-            },
-        );
+            });
+        }));
         cx.notify();
     }
 
@@ -224,18 +225,18 @@ impl SoundCumulus {
             .session_history
             .insert(0, history_track.clone());
         let auth_generation = self.auth_generation;
-        Self::spawn_bg(
-            cx,
-            move || soundcloud::record_play(&history_token, &history_track),
-            move |this, result, cx| {
+        let client = self.client.clone();
+        self.play_history_task = Some(cx.spawn(async move |this, cx| {
+            let result = client.record_play(&history_token, &history_track).await;
+            let _ = this.update(cx, |this, cx| {
                 if this.auth_generation == auth_generation
                     && let Err(error) = result
                 {
                     this.session.status = Some(error.to_string());
                     cx.notify();
                 }
-            },
-        );
+            });
+        }));
     }
 
     pub(super) fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
@@ -263,12 +264,13 @@ impl SoundCumulus {
         let generation = self.play_generation.bump();
         self.player
             .set_volume(self.volume_slider.read(cx).value().end());
+        let details_client = self.client.clone();
         let details_track = track.clone();
         let details_token = token.clone();
-        Self::spawn_bg(
-            cx,
-            move || fetch_track_details(&details_token, &details_track),
-            move |this, (waveform, comments), cx| {
+        self.play_details_task = Some(cx.spawn(async move |this, cx| {
+            let (waveform, comments) =
+                fetch_track_details(details_client, details_token, details_track).await;
+            let _ = this.update(cx, |this, cx| {
                 if this.play_generation == generation {
                     this.comment_timeline.set_timestamps(
                         comments
@@ -280,17 +282,17 @@ impl SoundCumulus {
                     this.session.comments = comments;
                     cx.notify();
                 }
-            },
-        );
+            });
+        }));
+        let stream_client = self.client.clone();
         let history_track = track.clone();
         let history_token = token.clone();
-        Self::spawn_bg(
-            cx,
-            move || audio::prepare_track_stream(&token, &track),
-            move |this, result, cx| {
+        self.play_task = Some(cx.spawn(async move |this, cx| {
+            let result = audio::prepare_track_stream(&stream_client, &token, &track).await;
+            let _ = this.update(cx, |this, cx| {
                 this.finish_stream_load(generation, result, history_track, history_token, cx);
-            },
-        );
+            });
+        }));
         cx.notify();
     }
 

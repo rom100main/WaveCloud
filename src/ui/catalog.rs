@@ -1,36 +1,30 @@
 use std::collections::HashSet;
+use std::future::Future;
 use std::hash::Hash;
 
 use super::{ArtistTab, Generation, LibraryTab, Page, SearchTab, SoundCumulus};
-use crate::soundcloud::{self, ApiError, Comment, OAuthToken, Track, TrackId};
-use futures::StreamExt;
-use gpui_kit::{AppContext as _, Context};
+use crate::soundcloud::{
+    ApiError, Comment, OAuthToken, PageLimit, SoundCloudClient, Track, TrackId,
+};
+use futures::StreamExt as _;
+use gpui_kit::Context;
 
 pub(super) fn dedup_by_key<T, K: Eq + Hash>(items: &mut Vec<T>, key: impl Fn(&T) -> K) {
     let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
 }
 
-pub(super) fn fetch_track_details(token: &OAuthToken, track: &Track) -> (Vec<u32>, Vec<Comment>) {
-    let waveform = soundcloud::waveform(track).unwrap_or_default();
-    let comments = soundcloud::comments(token, &track.id).unwrap_or_default();
-    (waveform, comments)
+pub(super) async fn fetch_track_details(
+    client: SoundCloudClient,
+    token: OAuthToken,
+    track: Track,
+) -> (Vec<u32>, Vec<Comment>) {
+    let (waveform, comments) =
+        futures::join!(client.waveform(&track), client.comments(&token, &track.id),);
+    (waveform.unwrap_or_default(), comments.unwrap_or_default())
 }
 
 impl SoundCumulus {
-    pub(super) fn spawn_bg<T: Send + 'static>(
-        cx: &Context<Self>,
-        work: impl FnOnce() -> T + Send + 'static,
-        apply: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
-    ) {
-        let task = cx.background_spawn(async move { work() });
-        cx.spawn(async move |this, cx| {
-            let value = task.await;
-            let _ = this.update(cx, |this, cx| apply(this, value, cx));
-        })
-        .detach();
-    }
-
     pub(super) fn require_token(&mut self, cx: &mut Context<Self>) -> Option<OAuthToken> {
         let token = self
             .session
@@ -45,22 +39,25 @@ impl SoundCumulus {
         token
     }
 
-    fn run_request<T: Send + 'static>(
+    fn run_request<T, Fut>(
         &mut self,
-        work: impl FnOnce(OAuthToken) -> Result<T, ApiError> + Send + 'static,
+        work: impl FnOnce(SoundCloudClient, OAuthToken) -> Fut + 'static,
         apply: impl FnOnce(&mut Self, T) + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) where
+        T: 'static,
+        Fut: Future<Output = Result<T, ApiError>> + 'static,
+    {
         let Some(token) = self.require_token(cx) else {
             return;
         };
         let generation = self.request_generation.bump();
         self.browse.loading = true;
         self.session.status = None;
-        Self::spawn_bg(
-            cx,
-            move || work(token),
-            move |this, result, cx| {
+        let client = self.client.clone();
+        self.browse_task = Some(cx.spawn(async move |this, cx| {
+            let result = work(client, token).await;
+            let _ = this.update(cx, |this, cx| {
                 if this.request_generation != generation {
                     return;
                 }
@@ -70,17 +67,19 @@ impl SoundCumulus {
                     Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
-            },
-        );
+            });
+        }));
         cx.notify();
     }
 
-    pub(super) fn load_tracks(
+    pub(super) fn load_tracks<Fut>(
         &mut self,
         title: String,
-        operation: impl FnOnce(OAuthToken) -> Result<Vec<Track>, ApiError> + Send + 'static,
+        operation: impl FnOnce(SoundCloudClient, OAuthToken) -> Fut + 'static,
         cx: &mut Context<Self>,
-    ) {
+    ) where
+        Fut: Future<Output = Result<Vec<Track>, ApiError>> + 'static,
+    {
         if self.session.token.is_none() {
             let _ = self.require_token(cx);
             return;
@@ -147,28 +146,25 @@ impl SoundCumulus {
         self.session.status = None;
         self.browse.title = "Favorites".into();
         self.browse.tracks.clear();
-        let (sender, mut receiver) = futures::channel::mpsc::unbounded();
-        cx.background_spawn(async move {
-            let result = soundcloud::favorites_pages(&token, &user_id, |tracks| {
-                sender.unbounded_send(Ok(Some(tracks))).is_ok()
-            });
-            let _ = sender.unbounded_send(result.map(|()| None));
-        })
-        .detach();
-        cx.spawn(async move |this, cx| {
+        let client = self.client.clone();
+        self.browse_task = Some(cx.spawn(async move |this, cx| {
             let mut seen = HashSet::new();
-            while let Some(result) = receiver.next().await {
+            let mut pages = client.favorites_stream(token, &user_id, PageLimit::default());
+            while let Some(page) = pages.next().await {
+                let event = page.map(Some);
                 let keep_receiving = this
                     .update(cx, |this, cx| {
-                        this.apply_favorites_page(generation, result, &mut seen, cx)
+                        this.apply_favorites_page(generation, event, &mut seen, cx)
                     })
                     .unwrap_or(false);
                 if !keep_receiving {
-                    break;
+                    return;
                 }
             }
-        })
-        .detach();
+            let _ = this.update(cx, |this, cx| {
+                this.apply_favorites_page(generation, Ok(None), &mut seen, cx);
+            });
+        }));
         cx.notify();
     }
 
@@ -188,7 +184,11 @@ impl SoundCumulus {
         self.session.submitted_query.clone_from(&query);
         let title = format!("Results for ‘{query}’");
         if self.browse.search_tab == SearchTab::Tracks {
-            self.load_tracks(title, move |token| soundcloud::search(&token, &query), cx);
+            self.load_tracks(
+                title,
+                move |client, token| async move { client.search(&token, &query).await },
+                cx,
+            );
             return;
         }
         if self.session.token.is_none() {
@@ -200,7 +200,7 @@ impl SoundCumulus {
         self.browse.title = title;
         match self.browse.search_tab {
             SearchTab::Artists => self.run_request(
-                move |token| soundcloud::search_users(&token, &query),
+                move |client, token| async move { client.search_users(&token, &query).await },
                 |this, mut users| {
                     dedup_by_key(&mut users, |u| u.id.clone());
                     this.browse.search_users = users;
@@ -208,7 +208,7 @@ impl SoundCumulus {
                 cx,
             ),
             SearchTab::Playlists => self.run_request(
-                move |token| soundcloud::search_playlists(&token, &query),
+                move |client, token| async move { client.search_playlists(&token, &query).await },
                 |this, mut playlists| {
                     dedup_by_key(&mut playlists, |p| p.id.clone());
                     this.browse.search_playlists = playlists;
@@ -225,7 +225,7 @@ impl SoundCumulus {
             return;
         };
         self.run_request(
-            move |token| soundcloud::following(&token, &id),
+            move |client, token| async move { client.following(&token, &id).await },
             |this, mut users| {
                 dedup_by_key(&mut users, |u| u.id.clone());
                 this.browse.following = users;
@@ -244,7 +244,7 @@ impl SoundCumulus {
             ArtistTab::Albums | ArtistTab::Playlists => {
                 self.browse.artist_playlists.clear();
                 self.run_request(
-                    move |token| soundcloud::artist_playlists(&token, &id),
+                    move |client, token| async move { client.artist_playlists(&token, &id).await },
                     |this, mut items| {
                         dedup_by_key(&mut items, |p| p.id.clone());
                         this.browse.artist_playlists = items;
@@ -257,7 +257,9 @@ impl SoundCumulus {
                 self.browse.tracks.clear();
                 let reposts_only = tab == ArtistTab::Reposts;
                 self.run_request(
-                    move |token| soundcloud::artist_stream(&token, &id, reposts_only),
+                    move |client, token| async move {
+                        client.artist_stream(&token, &id, reposts_only).await
+                    },
                     |this, (mut tracks, mut playlists)| {
                         dedup_by_key(&mut tracks, |t| t.id.clone());
                         dedup_by_key(&mut playlists, |p| p.id.clone());
@@ -271,8 +273,8 @@ impl SoundCumulus {
                 let popular = tab == ArtistTab::PopularTracks;
                 self.load_tracks(
                     user.username,
-                    move |token| {
-                        let mut tracks = soundcloud::artist_tracks(&token, &id)?;
+                    move |client, token| async move {
+                        let mut tracks = client.artist_tracks(&token, &id).await?;
                         if popular {
                             tracks.sort_by_key(|track| {
                                 std::cmp::Reverse(track.playback_count.unwrap_or(0))
@@ -293,22 +295,23 @@ impl SoundCumulus {
         let generation = self.view_generation.bump();
         self.session.view_loading = true;
         let Some(token) = self.session.token.clone() else {
+            self.details_task = None;
             self.session.view_loading = false;
             cx.notify();
             return;
         };
-        Self::spawn_bg(
-            cx,
-            move || fetch_track_details(&token, &track),
-            move |this, (waveform, comments), cx| {
+        let client = self.client.clone();
+        self.details_task = Some(cx.spawn(async move |this, cx| {
+            let (waveform, comments) = fetch_track_details(client, token, track).await;
+            let _ = this.update(cx, |this, cx| {
                 if this.view_generation == generation {
                     this.session.viewed_waveform = waveform;
                     this.session.viewed_comments = comments;
                     this.session.view_loading = false;
                     cx.notify();
                 }
-            },
-        );
+            });
+        }));
         cx.notify();
     }
 }
