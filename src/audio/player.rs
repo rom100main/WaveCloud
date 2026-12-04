@@ -3,16 +3,17 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use crate::api::{self, AudioStream, Track};
+use super::PlayerError;
+use crate::soundcloud::{self, AudioStream, OAuthToken, StreamProtocol, Track};
 
 const PREBUFFER_BYTES: usize = 64 * 1024;
 const CHUNK_BYTES: usize = 32 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum StreamState {
     Active,
     Eof,
-    Failed,
+    Failed(PlayerError),
     Cancelled,
 }
 
@@ -65,9 +66,10 @@ impl SharedBuffer {
     }
 
     fn status(&self) -> StreamState {
-        self.state
-            .lock()
-            .map_or(StreamState::Failed, |state| state.status)
+        self.state.lock().map_or(
+            StreamState::Failed(PlayerError::StreamInterrupted),
+            |state| state.status.clone(),
+        )
     }
 
     fn final_len(&self) -> Option<u64> {
@@ -106,8 +108,8 @@ impl Read for StreamingReader {
                 self.pos = self.pos.saturating_add(u64::try_from(count).unwrap_or(0));
                 return Ok(count);
             }
-            match state.status {
-                StreamState::Failed => {
+            match &state.status {
+                StreamState::Failed(_) => {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "audio stream download failed",
@@ -150,22 +152,21 @@ impl Seek for StreamingReader {
     }
 }
 
-fn fetch_audio(url: &str) -> Result<reqwest::blocking::Response, String> {
-    api::send_checked(
-        api::audio_http_client()?.get(url),
-        "SoundCloud couldn’t play this track",
-    )
+fn fetch_audio(url: &str) -> Result<reqwest::blocking::Response, PlayerError> {
+    Ok(soundcloud::send_checked(
+        soundcloud::audio_http_client()?.get(url),
+    )?)
 }
 
-fn fetch_playlist(url: &str) -> Result<reqwest::blocking::Response, String> {
-    api::send_checked(
-        api::http_client()?.get(url),
-        "SoundCloud couldn’t play this track",
-    )
+fn fetch_playlist(url: &str) -> Result<reqwest::blocking::Response, PlayerError> {
+    Ok(soundcloud::send_checked(
+        soundcloud::http_client()?.get(url),
+    )?)
 }
 
-fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), String> {
-    let base = reqwest::Url::parse(base_url).map_err(|_| "Invalid audio playlist URL.")?;
+fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), PlayerError> {
+    let base =
+        reqwest::Url::parse(base_url).map_err(|_| PlayerError::PlaylistParse("invalid URL"))?;
     let mut is_master = false;
     let mut urls = Vec::new();
     for line in body.lines().map(str::trim).filter(|line| !line.is_empty()) {
@@ -188,21 +189,21 @@ fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), String>
         };
         let url = base
             .join(target)
-            .map_err(|_| "Invalid audio segment URL.")?;
+            .map_err(|_| PlayerError::PlaylistParse("invalid segment URL"))?;
         if url.scheme() != "https" {
-            return Err("Invalid audio segment URL.".into());
+            return Err(PlayerError::PlaylistParse("insecure segment URL"));
         }
         urls.push(url.into());
     }
     Ok((is_master, urls))
 }
 
-fn fetch_m3u8(url: &str) -> Result<(bool, Vec<String>), String> {
+fn fetch_m3u8(url: &str) -> Result<(bool, Vec<String>), PlayerError> {
     let response = fetch_playlist(url)?;
     let final_url = response.url().as_str().to_owned();
     let body = response
         .text()
-        .map_err(|_| "Couldn’t read audio playlist.")?;
+        .map_err(|_| PlayerError::PlaylistParse("unreadable playlist"))?;
     parse_m3u8(&final_url, &body)
 }
 
@@ -210,7 +211,7 @@ fn build_decoder(
     buffer: Arc<SharedBuffer>,
     byte_len: Option<u64>,
     mime_type: &str,
-) -> Result<rodio::Decoder<StreamingReader>, String> {
+) -> Result<rodio::Decoder<StreamingReader>, PlayerError> {
     let mut builder = rodio::Decoder::builder().with_data(StreamingReader { buffer, pos: 0 });
     if let Some(len) = byte_len {
         builder = builder.with_byte_len(len);
@@ -225,14 +226,14 @@ fn build_decoder(
     }
     builder
         .build()
-        .map_err(|error| format!("SoundCloud audio format isn’t supported ({error})."))
+        .map_err(|error| PlayerError::UnsupportedFormat(error.to_string()))
 }
 
 fn start_stream(
     total_len: Option<u64>,
     mime_type: &str,
-    mut next_chunk: impl FnMut() -> Result<Option<Vec<u8>>, String> + Send + 'static,
-) -> Result<PreparedStream, String> {
+    mut next_chunk: impl FnMut() -> Result<Option<Vec<u8>>, PlayerError> + Send + 'static,
+) -> Result<PreparedStream, PlayerError> {
     let buffer = SharedBuffer::new(total_len);
     let mut prebuffered = 0_usize;
     let mut eof = false;
@@ -260,8 +261,8 @@ fn start_stream(
                             worker.set_status(StreamState::Eof);
                             return;
                         }
-                        Err(_) => {
-                            worker.set_status(StreamState::Failed);
+                        Err(err) => {
+                            worker.set_status(StreamState::Failed(err));
                             return;
                         }
                     }
@@ -270,7 +271,7 @@ fn start_stream(
             .is_err()
         {
             buffer.set_status(StreamState::Cancelled);
-            return Err("Couldn’t start audio download worker.".into());
+            return Err(PlayerError::WorkerSpawnFailed);
         }
     }
 
@@ -289,17 +290,17 @@ fn start_stream(
     })
 }
 
-fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
-    if stream.protocol == "hls" {
+fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, PlayerError> {
+    if stream.protocol == StreamProtocol::Hls {
         let (is_master, mut urls) = fetch_m3u8(&stream.url)?;
         if is_master {
             let first = urls
                 .first()
-                .ok_or("Audio playlist contains no playable variants.")?;
+                .ok_or(PlayerError::PlaylistParse("no playable variants"))?;
             urls = fetch_m3u8(first)?.1;
         }
         if urls.is_empty() {
-            return Err("Audio playlist contains no segments.".into());
+            return Err(PlayerError::PlaylistParse("no segments"));
         }
         let mut segments = urls.into_iter();
         return start_stream(None, &stream.mime_type, move || {
@@ -309,7 +310,7 @@ fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
             let bytes = fetch_playlist(&segment_url)?
                 .bytes()
                 .map(|b| b.to_vec())
-                .map_err(|_| "Couldn’t read audio data.".to_owned())?;
+                .map_err(|_| PlayerError::StreamInterrupted)?;
             Ok(Some(bytes))
         });
     }
@@ -319,7 +320,7 @@ fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
         let mut chunk = vec![0_u8; CHUNK_BYTES];
         let read = response
             .read(&mut chunk)
-            .map_err(|_| "Couldn’t read audio stream.".to_owned())?;
+            .map_err(|_| PlayerError::StreamInterrupted)?;
         if read == 0 {
             return Ok(None);
         }
@@ -340,14 +341,36 @@ impl PreparedStream {
     }
 }
 
-pub fn prepare_track_stream(token: &str, track: &Track) -> Result<PreparedStream, String> {
-    let mut last_error = String::from("This track has no supported stream.");
-    for candidate in api::stream_candidates(track)? {
-        match api::resolve_transcoding(token, track, candidate)
-            .and_then(|stream| prepare_stream(&stream))
-        {
+/// Resolves and prebuffers the highest-priority playable transcoding for a track.
+///
+/// # Errors
+/// Returns [`PlayerError`] if no candidate transcoding can be resolved or decoded.
+pub fn prepare_track_stream(
+    token: &OAuthToken,
+    track: &Track,
+) -> Result<PreparedStream, PlayerError> {
+    let mut last_error = PlayerError::Api(soundcloud::ApiError::NoPlayableStream);
+    for candidate in soundcloud::stream_candidates(track)? {
+        let stream = match soundcloud::resolve_transcoding(token, track, candidate) {
+            Ok(stream) => stream,
+            Err(api_err) => {
+                if !api_err.is_candidate_fallback_eligible() {
+                    return Err(PlayerError::Api(api_err));
+                }
+                last_error = PlayerError::Api(api_err);
+                continue;
+            }
+        };
+        match prepare_stream(&stream) {
             Ok(prepared) => return Ok(prepared),
-            Err(error) => last_error = error,
+            Err(error) => {
+                if let PlayerError::Api(ref api_err) = error
+                    && !api_err.is_candidate_fallback_eligible()
+                {
+                    return Err(error);
+                }
+                last_error = error;
+            }
         }
     }
     Err(last_error)
@@ -361,7 +384,14 @@ pub struct Player {
     volume: f32,
 }
 
+impl Default for Player {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Player {
+    #[must_use]
     pub const fn new() -> Self {
         Self {
             sink: None,
@@ -372,23 +402,23 @@ impl Player {
         }
     }
 
-    fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, String> {
+    fn ensure_sink(&mut self) -> Result<&rodio::MixerDeviceSink, PlayerError> {
         if self.sink.is_none() {
             let mut sink = rodio::DeviceSinkBuilder::open_default_sink()
-                .map_err(|error| format!("Couldn’t open audio output device: {error}"))?;
+                .map_err(|_| PlayerError::AudioDeviceUnavailable)?;
             sink.log_on_drop(false);
             self.sink = Some(sink);
         }
         self.sink
             .as_ref()
-            .ok_or_else(|| "Couldn’t open audio output device.".into())
+            .ok_or(PlayerError::AudioDeviceUnavailable)
     }
 
     fn attach_output(
         &mut self,
         decoder: rodio::Decoder<StreamingReader>,
         paused: bool,
-    ) -> Result<&rodio::Player, String> {
+    ) -> Result<&rodio::Player, PlayerError> {
         let volume = self.volume;
         let next = rodio::Player::connect_new(self.ensure_sink()?.mixer());
         next.set_volume(volume);
@@ -401,10 +431,14 @@ impl Player {
         }
         self.output
             .as_ref()
-            .ok_or_else(|| "Couldn’t start audio playback.".into())
+            .ok_or(PlayerError::AudioDeviceUnavailable)
     }
 
-    pub fn play_prepared(&mut self, prepared: PreparedStream) -> Result<(), String> {
+    /// Starts playback of a prebuffered stream.
+    ///
+    /// # Errors
+    /// Returns [`PlayerError::AudioDeviceUnavailable`] if the output device cannot be opened.
+    pub fn play_prepared(&mut self, prepared: PreparedStream) -> Result<(), PlayerError> {
         self.stop();
         self.attach_output(prepared.decoder, false)?;
         self.buffer = Some(prepared.buffer);
@@ -434,6 +468,7 @@ impl Player {
         self.mime_type.clear();
     }
 
+    #[must_use]
     pub fn position(&self) -> f64 {
         self.output
             .as_ref()
@@ -451,14 +486,19 @@ impl Player {
         self.buffer.as_deref().map(SharedBuffer::status)
     }
 
-    pub fn failed(&self) -> bool {
-        self.output.as_ref().is_some_and(rodio::Player::empty)
-            && matches!(
-                self.buffer_status(),
-                Some(StreamState::Failed | StreamState::Active)
-            )
+    #[must_use]
+    pub fn failure_error(&self) -> Option<PlayerError> {
+        if !self.output.as_ref().is_some_and(rodio::Player::empty) {
+            return None;
+        }
+        match self.buffer_status() {
+            Some(StreamState::Failed(err)) => Some(err),
+            Some(StreamState::Active) => Some(PlayerError::StreamInterrupted),
+            _ => None,
+        }
     }
 
+    #[must_use]
     pub fn finished(&self) -> bool {
         self.output.as_ref().is_some_and(rodio::Player::empty)
             && self.buffer_status() == Some(StreamState::Eof)

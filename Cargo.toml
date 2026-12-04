@@ -7,6 +7,10 @@ license = "MIT"
 repository = "https://github.com/rom100main/SoundCumulus"
 publish = false
 
+[lib]
+name = "soundcumulus"
+path = "src/lib.rs"
+
 [[bin]]
 name = "soundcumulus"
 path = "src/main.rs"

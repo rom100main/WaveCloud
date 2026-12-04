@@ -3,17 +3,11 @@
     windows_subsystem = "windows"
 )]
 
-mod api;
-mod comment_timeline;
-mod login;
-mod play_order;
-mod player;
-mod ui;
-
 use gpui_kit::{
     AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, point, px, rgb, size,
 };
+use soundcumulus::ui;
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound, Shuffle, Repeat, Repeat1]);
 

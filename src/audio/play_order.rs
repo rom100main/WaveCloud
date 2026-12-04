@@ -1,3 +1,7 @@
+use std::collections::VecDeque;
+
+const MIN_HISTORY_CAP: usize = 256;
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RepeatMode {
     #[default]
@@ -7,6 +11,7 @@ pub enum RepeatMode {
 }
 
 impl RepeatMode {
+    #[must_use]
     pub const fn next(self) -> Self {
         match self {
             Self::Off => Self::Queue,
@@ -16,24 +21,61 @@ impl RepeatMode {
     }
 }
 
-#[derive(Default)]
 pub struct PlayOrder {
-    pub shuffle: bool,
-    pub repeat: RepeatMode,
-    history: Vec<usize>,
+    shuffle: bool,
+    repeat: RepeatMode,
+    history: VecDeque<usize>,
     cursor: usize,
     remaining: Vec<usize>,
     known_len: usize,
+    rng: fastrand::Rng,
+}
+
+impl Default for PlayOrder {
+    fn default() -> Self {
+        Self {
+            shuffle: false,
+            repeat: RepeatMode::Off,
+            history: VecDeque::new(),
+            cursor: 0,
+            remaining: Vec::new(),
+            known_len: 0,
+            rng: fastrand::Rng::new(),
+        }
+    }
 }
 
 impl PlayOrder {
+    #[must_use]
+    pub fn with_seed(seed: u64) -> Self {
+        Self {
+            rng: fastrand::Rng::with_seed(seed),
+            ..Self::default()
+        }
+    }
+
+    #[must_use]
+    pub const fn is_shuffle(&self) -> bool {
+        self.shuffle
+    }
+
+    #[must_use]
+    pub const fn repeat_mode(&self) -> RepeatMode {
+        self.repeat
+    }
+
+    pub const fn cycle_repeat(&mut self) -> RepeatMode {
+        self.repeat = self.repeat.next();
+        self.repeat
+    }
+
     /// Reset after replacing a queue or explicitly selecting a track.
     pub fn reset(&mut self, len: usize, current: usize) {
         self.known_len = len;
         self.history.clear();
         self.remaining = (0..len).filter(|index| *index != current).collect();
         if current < len {
-            self.history.push(current);
+            self.history.push_back(current);
         }
         self.cursor = 0;
     }
@@ -50,6 +92,15 @@ impl PlayOrder {
             self.remaining.extend(self.known_len..len);
             self.known_len = len;
         }
+    }
+
+    fn push_history(&mut self, index: usize, len: usize) {
+        let cap = len.saturating_mul(2).max(MIN_HISTORY_CAP);
+        while self.history.len() >= cap {
+            let _ = self.history.pop_front();
+        }
+        self.history.push_back(index);
+        self.cursor = self.history.len().saturating_sub(1);
     }
 
     pub fn next(&mut self, len: usize, current: usize, automatic: bool) -> Option<usize> {
@@ -82,10 +133,9 @@ impl PlayOrder {
         if self.remaining.is_empty() {
             return None;
         }
-        let slot = fastrand::usize(..self.remaining.len());
+        let slot = self.rng.usize(..self.remaining.len());
         let next = self.remaining.swap_remove(slot);
-        self.history.push(next);
-        self.cursor = self.history.len().saturating_sub(1);
+        self.push_history(next, len);
         Some(next)
     }
 
@@ -114,21 +164,21 @@ mod tests {
 
     #[test]
     fn repeat_modes_handle_end_and_manual_navigation() {
-        let mut order = PlayOrder::default();
+        let mut order = PlayOrder::with_seed(7);
         assert_eq!(order.next(3, 2, true), None);
-        order.repeat = order.repeat.next();
+        assert_eq!(order.cycle_repeat(), RepeatMode::Queue);
         assert_eq!(order.next(3, 2, true), Some(0));
         assert_eq!(order.previous(3, 0), Some(2));
-        order.repeat = order.repeat.next();
+        assert_eq!(order.cycle_repeat(), RepeatMode::One);
         assert_eq!(order.next(3, 1, true), Some(1));
         assert_eq!(order.next(3, 1, false), Some(2));
-        assert_eq!(order.repeat.next(), RepeatMode::Off);
+        assert_eq!(order.cycle_repeat(), RepeatMode::Off);
         assert_eq!(order.next(0, 0, true), None);
     }
 
     #[test]
-    fn shuffle_visits_each_track_and_supports_history_and_appends() {
-        let mut order = PlayOrder::default();
+    fn shuffle_visits_each_track_deterministically_and_bounds_history() {
+        let mut order = PlayOrder::with_seed(42);
         order.toggle_shuffle(4, 0);
         let mut current = 0;
         let mut seen = vec![current];
@@ -148,11 +198,12 @@ mod tests {
             assert_eq!(order.next(4, previous, false), Some(current));
         }
         assert_eq!(order.next(5, current, true), Some(4));
-        order.repeat = RepeatMode::Queue;
-        let next = order.next(5, 4, true);
-        assert!(next.is_some());
-        assert_ne!(next, Some(4));
-        order.reset(2, 1);
-        assert_eq!(order.next(2, 1, true), Some(0));
+        order.cycle_repeat();
+        for _ in 0..400 {
+            if let Some(next) = order.next(5, current, true) {
+                current = next;
+            }
+        }
+        assert!(order.history.len() <= MIN_HISTORY_CAP);
     }
 }

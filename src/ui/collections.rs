@@ -3,7 +3,7 @@ use super::components::{
     artwork_button, count, keyboard_left_button, media_row, muted_left_button, playback_artwork,
     time,
 };
-use crate::api::{Playlist, Track, User};
+use crate::soundcloud::{Playlist, Track, User};
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{AnyElement, Context, ParentElement, SharedString, Styled, px};
@@ -34,14 +34,14 @@ impl SoundCumulus {
         focused: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let playlist_key = playlist.key();
+        let playlist_id = playlist.id.clone();
         let title_playlist = playlist.clone();
         let creator = playlist.user.clone();
-        let active = self.session.pending_collection.as_deref() == Some(playlist_key.as_str())
-            || (self.session.queue_collection.as_deref() == Some(playlist_key.as_str())
+        let active = self.session.pending_collection.as_ref() == Some(&playlist_id)
+            || (self.session.queue_collection.as_ref() == Some(&playlist_id)
                 && self.session.playback.is_active());
         let artwork = playback_artwork(
-            SharedString::from(format!("collection-image-{playlist_key}")),
+            SharedString::from(format!("collection-image-{playlist_id}")),
             playlist_artwork_url(playlist),
             &playlist.title,
             px(48.),
@@ -49,12 +49,12 @@ impl SoundCumulus {
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_playlist(&playlist_key, cx);
+            this.toggle_playlist(&playlist_id, cx);
         }));
         let middle = v_flex()
             .child(
                 keyboard_left_button(
-                    SharedString::from(format!("collection-{}", playlist.key())),
+                    SharedString::from(format!("collection-{}", playlist.id)),
                     playlist.title.clone(),
                     focused,
                     cx,
@@ -66,7 +66,7 @@ impl SoundCumulus {
             .when_some(creator, |row, creator| {
                 row.child(
                     muted_left_button(
-                        SharedString::from(format!("collection-creator-{}", playlist.key())),
+                        SharedString::from(format!("collection-creator-{}", playlist.id)),
                         creator.username.clone(),
                         cx,
                     )
@@ -93,7 +93,7 @@ impl SoundCumulus {
         let image_user = user.clone();
         let title_user = user.clone();
         let artwork = artwork_button(
-            SharedString::from(format!("{namespace}-image-{}", user.key())),
+            SharedString::from(format!("{namespace}-image-{}", user.id)),
             user.avatar_url.as_deref(),
             format!("Open {}", user.username),
             cx,
@@ -102,7 +102,7 @@ impl SoundCumulus {
             this.open_artist(image_user.clone(), cx);
         }));
         let title = keyboard_left_button(
-            SharedString::from(format!("{namespace}-{}", user.key())),
+            SharedString::from(format!("{namespace}-{}", user.id)),
             user.username.clone(),
             focused,
             cx,
@@ -130,7 +130,7 @@ impl SoundCumulus {
             time(track.duration)
         );
         let artwork = playback_artwork(
-            SharedString::from(format!("track-image-{}", track.key())),
+            SharedString::from(format!("track-image-{}", track.id)),
             track
                 .artwork_url
                 .as_deref()
@@ -146,7 +146,7 @@ impl SoundCumulus {
         let middle = v_flex()
             .child(
                 keyboard_left_button(
-                    SharedString::from(format!("track-{}", track.key())),
+                    SharedString::from(format!("track-{}", track.id)),
                     track.title.clone(),
                     focused,
                     cx,
@@ -157,7 +157,7 @@ impl SoundCumulus {
             )
             .child(
                 muted_left_button(
-                    SharedString::from(format!("artist-{}", track.key())),
+                    SharedString::from(format!("artist-{}", track.id)),
                     track.user.username.clone(),
                     cx,
                 )

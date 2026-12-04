@@ -1,7 +1,7 @@
 use super::catalog::dedup_by_key;
 use super::{BrowseState, SessionState, SoundCumulus};
-use crate::api;
-use crate::login::LoginView;
+use crate::auth::LoginView;
+use crate::soundcloud::{self, ApiError, OAuthToken};
 use gpui_kit::{Context, Window};
 
 impl SoundCumulus {
@@ -9,7 +9,7 @@ impl SoundCumulus {
         match LoginView::new(window, cx) {
             Ok(login) => self.login = Some(login),
             Err(error) => {
-                self.session.status = Some(error);
+                self.session.status = Some(error.to_string());
                 cx.notify();
                 return;
             }
@@ -44,7 +44,7 @@ impl SoundCumulus {
         cx.notify();
     }
 
-    fn connect(&mut self, token: String, cx: &mut Context<Self>) {
+    fn connect(&mut self, token: OAuthToken, cx: &mut Context<Self>) {
         let generation = self.auth_generation.bump();
         self.browse.loading = true;
         self.session.status = None;
@@ -52,9 +52,9 @@ impl SoundCumulus {
         Self::spawn_bg(
             cx,
             move || {
-                let user = api::me(&token)?;
-                let playlists = api::playlists(&token)?;
-                Ok::<_, String>((token, user, playlists))
+                let user = soundcloud::me(&token)?;
+                let playlists = soundcloud::playlists(&token)?;
+                Ok::<_, ApiError>((token, user, playlists))
             },
             move |this, result, cx| {
                 if this.auth_generation != generation {
@@ -63,14 +63,14 @@ impl SoundCumulus {
                 this.browse.loading = false;
                 match result {
                     Ok((token, user, mut playlists)) => {
-                        this.session.token = token;
+                        this.session.token = Some(token);
                         this.session.user = Some(user);
-                        dedup_by_key(&mut playlists, api::Playlist::key);
+                        dedup_by_key(&mut playlists, |p| p.id.clone());
                         this.session.playlists = playlists;
                         this.session.status = None;
-                        this.load_tracks("Your feed".into(), |token| api::feed(&token), cx);
+                        this.load_tracks("Your feed".into(), |token| soundcloud::feed(&token), cx);
                     }
-                    Err(error) => this.session.status = Some(error),
+                    Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
             },

@@ -1,8 +1,8 @@
 use super::components::{time, user_avatar};
 use super::playback::{ms_to_seconds, seconds_to_ms};
-use super::{Page, SoundCumulus};
-use crate::api::{Comment, Track};
-use crate::play_order::RepeatMode;
+use super::{CommentSurface, SoundCumulus};
+use crate::audio::RepeatMode;
+use crate::soundcloud::{Comment, Track};
 use conv::{ConvUtil as _, UnwrapOrInf as _};
 use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
@@ -48,11 +48,12 @@ impl SoundCumulus {
     pub(super) fn comment_row(
         comment: &Comment,
         index: usize,
-        prefix: &'static str,
+        surface: CommentSurface,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let avatar_author = comment.user.clone();
         let name_author = comment.user.clone();
+        let prefix = surface.prefix();
         let key = format!("{prefix}-comment-{}-{index}", comment.id.unwrap_or(0));
         let mut header = h_flex().gap_1().min_w_0().child(
             Button::new(SharedString::from(format!("{key}-author")))
@@ -88,7 +89,12 @@ impl SoundCumulus {
                                 .child(time(Some(timestamp))),
                         )
                         .on_click(cx.listener(move |this, _, window, cx| {
-                            this.seek_to_comment(timestamp, prefix == "detail", window, cx);
+                            this.seek_to_comment(
+                                timestamp,
+                                surface == CommentSurface::Detail,
+                                window,
+                                cx,
+                            );
                         })),
                 );
         }
@@ -210,7 +216,7 @@ impl SoundCumulus {
             .border_color(cx.theme().border)
             .bg(cx.theme().popover.opacity(1.))
             .text_sm()
-            .child(Self::comment_row(comment, index, "popup", cx))
+            .child(Self::comment_row(comment, index, CommentSurface::Popup, cx))
             .with_animation(
                 SharedString::from(format!(
                     "comment-{}-{index}-{}",
@@ -248,7 +254,7 @@ impl SoundCumulus {
     ) -> impl IntoElement {
         let (track, samples, comments, state, focus) = if detail {
             (
-                self.browse.viewed_track.as_ref(),
+                self.browse.page.viewed_track(),
                 self.session.viewed_waveform.as_slice(),
                 self.session.viewed_comments.as_slice(),
                 &self.detail_seek_slider,
@@ -319,24 +325,25 @@ impl SoundCumulus {
 
     fn expand_player_details(&mut self, cx: &mut Context<Self>) {
         if let Some(track) = self.session.selected.clone() {
-            if self.browse.page != Page::Track || !self.viewed_is_selected() {
+            if !self.viewed_is_selected() {
                 self.remember(cx);
                 self.browse.viewed_favorites_generation = self.session.queue_favorites_generation;
                 self.set_viewed_track(track, cx);
             }
-            self.browse.page = Page::Track;
             self.content_scroll.scroll_to(ListOffset::default());
             cx.notify();
         }
     }
 
     fn player_right_controls(&self, cx: &Context<Self>) -> AnyElement {
-        let shuffle_label = if self.session.play_order.shuffle {
+        let shuffle_on = self.session.play_order.is_shuffle();
+        let repeat_mode = self.session.play_order.repeat_mode();
+        let shuffle_label = if shuffle_on {
             "Shuffle on"
         } else {
             "Shuffle off"
         };
-        let repeat_label = match self.session.play_order.repeat {
+        let repeat_label = match repeat_mode {
             RepeatMode::Off => "Repeat off",
             RepeatMode::Queue => "Repeat queue",
             RepeatMode::One => "Repeat one",
@@ -369,7 +376,7 @@ impl SoundCumulus {
                             .tooltip(shuffle_label)
                             .child(
                                 div()
-                                    .text_color(if self.session.play_order.shuffle {
+                                    .text_color(if shuffle_on {
                                         cx.theme().primary
                                     } else {
                                         cx.theme().foreground
@@ -391,22 +398,19 @@ impl SoundCumulus {
                             .tooltip(repeat_label)
                             .child(
                                 div()
-                                    .text_color(
-                                        if self.session.play_order.repeat == RepeatMode::Off {
-                                            cx.theme().foreground
-                                        } else {
-                                            cx.theme().primary
-                                        },
-                                    )
-                                    .child(if self.session.play_order.repeat == RepeatMode::One {
+                                    .text_color(if repeat_mode == RepeatMode::Off {
+                                        cx.theme().foreground
+                                    } else {
+                                        cx.theme().primary
+                                    })
+                                    .child(if repeat_mode == RepeatMode::One {
                                         IconName::Repeat1
                                     } else {
                                         IconName::Repeat
                                     }),
                             )
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.session.play_order.repeat =
-                                    this.session.play_order.repeat.next();
+                                this.session.play_order.cycle_repeat();
                                 cx.notify();
                             })),
                     )

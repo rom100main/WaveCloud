@@ -1,16 +1,19 @@
-use super::{Generation, Page, SoundCumulus};
-use crate::api::{self, Comment, Track, User};
+use std::collections::HashSet;
+use std::hash::Hash;
+
+use super::{ArtistTab, Generation, LibraryTab, Page, SearchTab, SoundCumulus};
+use crate::soundcloud::{self, ApiError, Comment, OAuthToken, Track, TrackId};
 use futures::StreamExt;
 use gpui_kit::{AppContext as _, Context};
 
-pub(super) fn dedup_by_key<T>(items: &mut Vec<T>, key: impl Fn(&T) -> String) {
-    let mut seen = std::collections::HashSet::new();
+pub(super) fn dedup_by_key<T, K: Eq + Hash>(items: &mut Vec<T>, key: impl Fn(&T) -> K) {
+    let mut seen = HashSet::new();
     items.retain(|item| seen.insert(key(item)));
 }
 
-pub(super) fn fetch_track_details(token: &str, track: &Track) -> (Vec<u32>, Vec<Comment>) {
-    let waveform = api::waveform(track).unwrap_or_default();
-    let comments = api::comments(token, &track.key()).unwrap_or_default();
+pub(super) fn fetch_track_details(token: &OAuthToken, track: &Track) -> (Vec<u32>, Vec<Comment>) {
+    let waveform = soundcloud::waveform(track).unwrap_or_default();
+    let comments = soundcloud::comments(token, &track.id).unwrap_or_default();
     (waveform, comments)
 }
 
@@ -28,18 +31,23 @@ impl SoundCumulus {
         .detach();
     }
 
-    fn require_token(&mut self, cx: &mut Context<Self>) -> Option<String> {
-        if self.session.token.is_empty() {
+    pub(super) fn require_token(&mut self, cx: &mut Context<Self>) -> Option<OAuthToken> {
+        let token = self
+            .session
+            .token
+            .as_ref()
+            .filter(|t| !t.is_empty())
+            .cloned();
+        if token.is_none() {
             self.session.status = Some("Connect your SoundCloud account first.".into());
             cx.notify();
-            return None;
         }
-        Some(self.session.token.clone())
+        token
     }
 
     fn run_request<T: Send + 'static>(
         &mut self,
-        work: impl FnOnce(String) -> Result<T, String> + Send + 'static,
+        work: impl FnOnce(OAuthToken) -> Result<T, ApiError> + Send + 'static,
         apply: impl FnOnce(&mut Self, T) + 'static,
         cx: &mut Context<Self>,
     ) {
@@ -59,7 +67,7 @@ impl SoundCumulus {
                 this.browse.loading = false;
                 match result {
                     Ok(value) => apply(this, value),
-                    Err(error) => this.session.status = Some(error),
+                    Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
             },
@@ -70,10 +78,10 @@ impl SoundCumulus {
     pub(super) fn load_tracks(
         &mut self,
         title: String,
-        operation: impl FnOnce(String) -> Result<Vec<Track>, String> + Send + 'static,
+        operation: impl FnOnce(OAuthToken) -> Result<Vec<Track>, ApiError> + Send + 'static,
         cx: &mut Context<Self>,
     ) {
-        if self.session.token.is_empty() {
+        if self.session.token.is_none() {
             let _ = self.require_token(cx);
             return;
         }
@@ -82,12 +90,14 @@ impl SoundCumulus {
         self.run_request(
             operation,
             |this, mut tracks| {
-                if this.browse.page == Page::Library && this.browse.library_tab == "History" {
+                if this.browse.page == Page::Library
+                    && this.browse.library_tab == LibraryTab::History
+                {
                     let mut recent = this.session.session_history.clone();
                     recent.append(&mut tracks);
                     tracks = recent;
                 }
-                dedup_by_key(&mut tracks, Track::key);
+                dedup_by_key(&mut tracks, |t| t.id.clone());
                 this.browse.tracks = tracks;
             },
             cx,
@@ -97,8 +107,8 @@ impl SoundCumulus {
     fn apply_favorites_page(
         &mut self,
         generation: Generation,
-        result: Result<Option<Vec<Track>>, String>,
-        seen: &mut std::collections::HashSet<String>,
+        result: Result<Option<Vec<Track>>, ApiError>,
+        seen: &mut HashSet<TrackId>,
         cx: &mut Context<Self>,
     ) -> bool {
         if self.request_generation != generation {
@@ -108,7 +118,7 @@ impl SoundCumulus {
             Ok(Some(tracks)) => {
                 let tracks: Vec<_> = tracks
                     .into_iter()
-                    .filter(|track| seen.insert(track.key()))
+                    .filter(|track| seen.insert(track.id.clone()))
                     .collect();
                 if self.session.queue_favorites_generation == Some(generation) {
                     self.session.queue.extend(tracks.iter().cloned());
@@ -118,7 +128,7 @@ impl SoundCumulus {
             Ok(None) => self.browse.loading = false,
             Err(error) => {
                 self.browse.loading = false;
-                self.session.status = Some(error);
+                self.session.status = Some(error.to_string());
             }
         }
         cx.notify();
@@ -129,26 +139,24 @@ impl SoundCumulus {
         let Some(token) = self.require_token(cx) else {
             return;
         };
+        let Some(user_id) = self.session.user.as_ref().map(|u| u.id.clone()) else {
+            return;
+        };
         let generation = self.request_generation.bump();
         self.browse.loading = true;
         self.session.status = None;
         self.browse.title = "Favorites".into();
         self.browse.tracks.clear();
-        let user_id = self
-            .session
-            .user
-            .as_ref()
-            .map_or_else(String::new, User::key);
         let (sender, mut receiver) = futures::channel::mpsc::unbounded();
         cx.background_spawn(async move {
-            let result = api::favorites_pages(&token, &user_id, |tracks| {
+            let result = soundcloud::favorites_pages(&token, &user_id, |tracks| {
                 sender.unbounded_send(Ok(Some(tracks))).is_ok()
             });
             let _ = sender.unbounded_send(result.map(|()| None));
         })
         .detach();
         cx.spawn(async move |this, cx| {
-            let mut seen = std::collections::HashSet::new();
+            let mut seen = HashSet::new();
             while let Some(result) = receiver.next().await {
                 let keep_receiving = this
                     .update(cx, |this, cx| {
@@ -179,107 +187,116 @@ impl SoundCumulus {
         self.browse.page = Page::Search;
         self.session.submitted_query.clone_from(&query);
         let title = format!("Results for ‘{query}’");
-        if self.browse.search_tab == "Tracks" {
-            self.load_tracks(title, move |token| api::search(&token, &query), cx);
+        if self.browse.search_tab == SearchTab::Tracks {
+            self.load_tracks(title, move |token| soundcloud::search(&token, &query), cx);
             return;
         }
-        if self.session.token.is_empty() {
+        if self.session.token.is_none() {
             let _ = self.require_token(cx);
             return;
         }
         self.browse.search_users.clear();
         self.browse.search_playlists.clear();
         self.browse.title = title;
-        if self.browse.search_tab == "Artists" {
-            self.run_request(
-                move |token| api::search_users(&token, &query),
+        match self.browse.search_tab {
+            SearchTab::Artists => self.run_request(
+                move |token| soundcloud::search_users(&token, &query),
                 |this, mut users| {
-                    dedup_by_key(&mut users, User::key);
+                    dedup_by_key(&mut users, |u| u.id.clone());
                     this.browse.search_users = users;
                 },
                 cx,
-            );
-        } else {
-            self.run_request(
-                move |token| api::search_playlists(&token, &query),
+            ),
+            SearchTab::Playlists => self.run_request(
+                move |token| soundcloud::search_playlists(&token, &query),
                 |this, mut playlists| {
-                    dedup_by_key(&mut playlists, api::Playlist::key);
+                    dedup_by_key(&mut playlists, |p| p.id.clone());
                     this.browse.search_playlists = playlists;
                 },
                 cx,
-            );
+            ),
+            SearchTab::Tracks => {}
         }
     }
 
     pub(super) fn load_following(&mut self, cx: &mut Context<Self>) {
-        let id = self
-            .session
-            .user
-            .as_ref()
-            .map_or_else(String::new, User::key);
+        let Some(id) = self.session.user.as_ref().map(|u| u.id.clone()) else {
+            let _ = self.require_token(cx);
+            return;
+        };
         self.run_request(
-            move |token| api::following(&token, &id),
+            move |token| soundcloud::following(&token, &id),
             |this, mut users| {
-                dedup_by_key(&mut users, User::key);
+                dedup_by_key(&mut users, |u| u.id.clone());
                 this.browse.following = users;
             },
             cx,
         );
     }
 
-    pub(super) fn select_artist_tab(&mut self, tab: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn select_artist_tab(&mut self, tab: ArtistTab, cx: &mut Context<Self>) {
         let Page::Artist(user) = self.browse.page.clone() else {
             return;
         };
         self.browse.artist_tab = tab;
-        let id = user.key();
-        if tab == "Albums" || tab == "Playlists" {
-            self.browse.artist_playlists.clear();
-            self.run_request(
-                move |token| api::artist_playlists(&token, &id),
-                |this, mut items| {
-                    dedup_by_key(&mut items, api::Playlist::key);
-                    this.browse.artist_playlists = items;
-                },
-                cx,
-            );
-        } else if tab == "Reposts" || tab == "All" {
-            self.browse.artist_playlists.clear();
-            self.browse.tracks.clear();
-            self.run_request(
-                move |token| api::artist_stream(&token, &id, tab == "Reposts"),
-                |this, (mut tracks, mut playlists)| {
-                    dedup_by_key(&mut tracks, Track::key);
-                    dedup_by_key(&mut playlists, crate::api::Playlist::key);
-                    this.browse.tracks = tracks;
-                    this.browse.artist_playlists = playlists;
-                },
-                cx,
-            );
-        } else {
-            self.load_tracks(
-                user.username,
-                move |token| {
-                    let mut tracks = api::artist_tracks(&token, &id)?;
-                    if tab == "Popular tracks" {
-                        tracks.sort_by_key(|track| {
-                            std::cmp::Reverse(track.playback_count.unwrap_or(0))
-                        });
-                    }
-                    Ok(tracks)
-                },
-                cx,
-            );
+        let id = user.id;
+        match tab {
+            ArtistTab::Albums | ArtistTab::Playlists => {
+                self.browse.artist_playlists.clear();
+                self.run_request(
+                    move |token| soundcloud::artist_playlists(&token, &id),
+                    |this, mut items| {
+                        dedup_by_key(&mut items, |p| p.id.clone());
+                        this.browse.artist_playlists = items;
+                    },
+                    cx,
+                );
+            }
+            ArtistTab::Reposts | ArtistTab::All => {
+                self.browse.artist_playlists.clear();
+                self.browse.tracks.clear();
+                let reposts_only = tab == ArtistTab::Reposts;
+                self.run_request(
+                    move |token| soundcloud::artist_stream(&token, &id, reposts_only),
+                    |this, (mut tracks, mut playlists)| {
+                        dedup_by_key(&mut tracks, |t| t.id.clone());
+                        dedup_by_key(&mut playlists, |p| p.id.clone());
+                        this.browse.tracks = tracks;
+                        this.browse.artist_playlists = playlists;
+                    },
+                    cx,
+                );
+            }
+            ArtistTab::PopularTracks | ArtistTab::Tracks => {
+                let popular = tab == ArtistTab::PopularTracks;
+                self.load_tracks(
+                    user.username,
+                    move |token| {
+                        let mut tracks = soundcloud::artist_tracks(&token, &id)?;
+                        if popular {
+                            tracks.sort_by_key(|track| {
+                                std::cmp::Reverse(track.playback_count.unwrap_or(0))
+                            });
+                        }
+                        Ok(tracks)
+                    },
+                    cx,
+                );
+            }
         }
     }
 
     pub(super) fn set_viewed_track(&mut self, track: Track, cx: &mut Context<Self>) {
-        self.browse.viewed_track = Some(track.clone());
+        self.browse.page = Page::Track(Box::new(track.clone()));
         self.session.viewed_waveform.clear();
         self.session.viewed_comments.clear();
         let generation = self.view_generation.bump();
         self.session.view_loading = true;
-        let token = self.session.token.clone();
+        let Some(token) = self.session.token.clone() else {
+            self.session.view_loading = false;
+            cx.notify();
+            return;
+        };
         Self::spawn_bg(
             cx,
             move || fetch_track_details(&token, &track),

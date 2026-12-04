@@ -1,7 +1,10 @@
 use super::components::{count, muted_left_button, playback_artwork, user_avatar};
 use super::playback::seconds_to_ms;
-use super::{ContentRow, KeyboardRegion, Page, SoundCumulus};
-use crate::api::{Track, User};
+use super::{
+    ArtistTab, CommentSurface, ContentRow, KeyboardRegion, LibraryTab, Page, SearchTab,
+    SoundCumulus,
+};
+use crate::soundcloud::{Track, User};
 use gpui_kit::base::{Selectable, StyledExt};
 use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -10,23 +13,40 @@ use gpui_kit::{
     px,
 };
 
-pub(super) const SEARCH_TABS: &[&str] = &["Tracks", "Artists", "Playlists"];
-pub(super) const LIBRARY_TABS: &[&str] = &[
-    "Favorites",
-    "Playlists",
-    "Albums",
-    "Stations",
-    "Following",
-    "History",
-];
-pub(super) const ARTIST_TABS: &[&str] = &[
-    "All",
-    "Popular tracks",
-    "Tracks",
-    "Albums",
-    "Playlists",
-    "Reposts",
-];
+trait TabItem: Copy + PartialEq + 'static {
+    fn id(self) -> &'static str;
+    fn label(self) -> &'static str;
+}
+
+impl TabItem for LibraryTab {
+    fn id(self) -> &'static str {
+        Self::id(self)
+    }
+
+    fn label(self) -> &'static str {
+        Self::label(self)
+    }
+}
+
+impl TabItem for SearchTab {
+    fn id(self) -> &'static str {
+        Self::id(self)
+    }
+
+    fn label(self) -> &'static str {
+        Self::label(self)
+    }
+}
+
+impl TabItem for ArtistTab {
+    fn id(self) -> &'static str {
+        Self::id(self)
+    }
+
+    fn label(self) -> &'static str {
+        Self::label(self)
+    }
+}
 
 impl SoundCumulus {
     pub(super) fn content(&self, cx: &Context<Self>) -> AnyElement {
@@ -59,17 +79,10 @@ impl SoundCumulus {
                 || div().into_any_element(),
                 |p| self.playlist_row(p, focused, cx),
             ),
-            ContentRow::Artist(following, ix) => {
-                let namespace = if following {
-                    "following"
-                } else {
-                    "search-artist"
-                };
-                self.artist_at(following, ix).map_or_else(
-                    || div().into_any_element(),
-                    |u| Self::artist_row(u, namespace, focused, cx),
-                )
-            }
+            ContentRow::Artist(source, ix) => self.artist_at(source, ix).map_or_else(
+                || div().into_any_element(),
+                |u| Self::artist_row(u, source.namespace(), focused, cx),
+            ),
             ContentRow::Comment(ix) => self.session.viewed_comments.get(ix).map_or_else(
                 || div().into_any_element(),
                 |comment| {
@@ -77,7 +90,7 @@ impl SoundCumulus {
                         .py_3()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(Self::comment_row(comment, ix, "detail", cx))
+                        .child(Self::comment_row(comment, ix, CommentSurface::Detail, cx))
                         .into_any_element()
                 },
             ),
@@ -85,12 +98,12 @@ impl SoundCumulus {
         div().w_full().px_8().child(item).into_any_element()
     }
 
-    fn tab_bar(
+    fn tab_bar<T: TabItem>(
         prefix: &'static str,
-        tabs: &[&'static str],
-        active: &str,
+        tabs: &[T],
+        active: T,
         bordered: bool,
-        on_select: fn(&mut Self, &'static str, &mut Context<Self>),
+        on_select: fn(&mut Self, T, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> Div {
         let mut bar = div().flex().gap_2().when(bordered, |bar| {
@@ -98,9 +111,9 @@ impl SoundCumulus {
         });
         for &tab in tabs {
             bar = bar.child(
-                Button::new(SharedString::from(format!("{prefix}-{tab}")))
+                Button::new(SharedString::from(format!("{prefix}-{}", tab.id())))
                     .ghost()
-                    .label(tab)
+                    .label(tab.label())
                     .selected(active == tab)
                     .on_click(cx.listener(move |this, _, _, cx| on_select(this, tab, cx))),
             );
@@ -150,7 +163,7 @@ impl SoundCumulus {
                         .font_semibold()
                         .child("Sign in to SoundCloud"),
                 )
-                .child(div().w_full().h(px(560.)).child(login.view.clone()))
+                .child(div().w_full().h(px(560.)).child(login.view()))
                 .child(
                     Button::new("cancel-login")
                         .ghost()
@@ -193,7 +206,7 @@ impl SoundCumulus {
     fn search_header(&self, content: Div, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
             "search-tab",
-            SEARCH_TABS,
+            SearchTab::ALL,
             self.browse.search_tab,
             false,
             |this, tab, cx| {
@@ -219,7 +232,7 @@ impl SoundCumulus {
     fn library_header(&self, content: Div, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
             "library-tab",
-            LIBRARY_TABS,
+            LibraryTab::ALL,
             self.browse.library_tab,
             true,
             Self::select_library_tab,
@@ -233,7 +246,7 @@ impl SoundCumulus {
     fn artist_header(&self, content: Div, user: &User, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
             "artist-tab",
-            ARTIST_TABS,
+            ArtistTab::ALL,
             self.browse.artist_tab,
             true,
             |this, tab, cx| {
@@ -389,13 +402,7 @@ impl SoundCumulus {
                         .child(self.browse.title.clone()),
                 ),
             Page::Artist(user) => self.artist_header(content, user, cx),
-            Page::Track => {
-                if let Some(track) = &self.browse.viewed_track {
-                    self.track_detail_header(content, track, window, cx)
-                } else {
-                    content
-                }
-            }
+            Page::Track(track) => self.track_detail_header(content, track, window, cx),
         };
         if self.content_rows.is_empty()
             && (matches!(

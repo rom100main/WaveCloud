@@ -11,11 +11,10 @@ mod shell;
 
 pub use keyboard::init_shortcuts;
 
-use crate::api::{Comment, Playlist, Track, User};
+use crate::audio::{PlayOrder, Player};
+use crate::auth::LoginView;
 use crate::comment_timeline::CommentTimeline;
-use crate::login::LoginView;
-use crate::play_order::PlayOrder;
-use crate::player::Player;
+use crate::soundcloud::{Comment, OAuthToken, Playlist, PlaylistId, PlaylistKind, Track, User};
 use gpui_kit::component::{
     input::{InputEvent, InputState},
     slider::{SliderEvent, SliderState},
@@ -26,12 +25,180 @@ use gpui_kit::{
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct Generation(u64);
+pub(super) struct Generation(pub(super) u64);
 
 impl Generation {
-    const fn bump(&mut self) -> Self {
+    pub(super) const fn bump(&mut self) -> Self {
         self.0 = self.0.wrapping_add(1);
         *self
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum LibraryTab {
+    #[default]
+    Favorites,
+    Playlists,
+    Albums,
+    Stations,
+    Following,
+    History,
+}
+
+impl LibraryTab {
+    pub(super) const ALL: &[Self] = &[
+        Self::Favorites,
+        Self::Playlists,
+        Self::Albums,
+        Self::Stations,
+        Self::Following,
+        Self::History,
+    ];
+
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Favorites => "favorites",
+            Self::Playlists => "playlists",
+            Self::Albums => "albums",
+            Self::Stations => "stations",
+            Self::Following => "following",
+            Self::History => "history",
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Favorites => "Favorites",
+            Self::Playlists => "Playlists",
+            Self::Albums => "Albums",
+            Self::Stations => "Stations",
+            Self::Following => "Following",
+            Self::History => "History",
+        }
+    }
+
+    pub(super) fn step(self, forward: bool) -> Option<Self> {
+        step_slice(Self::ALL, self, forward)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum SearchTab {
+    #[default]
+    Tracks,
+    Artists,
+    Playlists,
+}
+
+impl SearchTab {
+    pub(super) const ALL: &[Self] = &[Self::Tracks, Self::Artists, Self::Playlists];
+
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::Tracks => "tracks",
+            Self::Artists => "artists",
+            Self::Playlists => "playlists",
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::Tracks => "Tracks",
+            Self::Artists => "Artists",
+            Self::Playlists => "Playlists",
+        }
+    }
+
+    pub(super) fn step(self, forward: bool) -> Option<Self> {
+        step_slice(Self::ALL, self, forward)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum ArtistTab {
+    #[default]
+    All,
+    PopularTracks,
+    Tracks,
+    Albums,
+    Playlists,
+    Reposts,
+}
+
+impl ArtistTab {
+    pub(super) const ALL: &[Self] = &[
+        Self::All,
+        Self::PopularTracks,
+        Self::Tracks,
+        Self::Albums,
+        Self::Playlists,
+        Self::Reposts,
+    ];
+
+    pub(super) const fn id(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::PopularTracks => "popular-tracks",
+            Self::Tracks => "tracks",
+            Self::Albums => "albums",
+            Self::Playlists => "playlists",
+            Self::Reposts => "reposts",
+        }
+    }
+
+    pub(super) const fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::PopularTracks => "Popular tracks",
+            Self::Tracks => "Tracks",
+            Self::Albums => "Albums",
+            Self::Playlists => "Playlists",
+            Self::Reposts => "Reposts",
+        }
+    }
+
+    pub(super) fn step(self, forward: bool) -> Option<Self> {
+        step_slice(Self::ALL, self, forward)
+    }
+}
+
+fn step_slice<T: Copy + PartialEq>(items: &[T], current: T, forward: bool) -> Option<T> {
+    let index = items.iter().position(|&item| item == current).unwrap_or(0);
+    let next = if forward {
+        index.saturating_add(1).min(items.len().saturating_sub(1))
+    } else {
+        index.saturating_sub(1)
+    };
+    (next != index).then(|| items.get(next).copied()).flatten()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArtistSource {
+    Following,
+    Search,
+}
+
+impl ArtistSource {
+    pub(super) const fn namespace(self) -> &'static str {
+        match self {
+            Self::Following => "following",
+            Self::Search => "search-artist",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum CommentSurface {
+    Detail,
+    Popup,
+}
+
+impl CommentSurface {
+    pub(super) const fn prefix(self) -> &'static str {
+        match self {
+            Self::Detail => "detail",
+            Self::Popup => "popup",
+        }
     }
 }
 
@@ -73,22 +240,50 @@ enum KeyboardRegion {
     Queue,
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Page {
     Home,
     Feed,
     Search,
     Library,
-    Playlist(String),
+    Playlist(PlaylistId),
     Artist(User),
-    Track,
+    Track(Box<Track>),
+}
+
+impl Page {
+    fn same_route(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Home, Self::Home)
+            | (Self::Feed, Self::Feed)
+            | (Self::Search, Self::Search)
+            | (Self::Library, Self::Library) => true,
+            (Self::Playlist(a), Self::Playlist(b)) => a == b,
+            (Self::Artist(a), Self::Artist(b)) => a.id == b.id,
+            (Self::Track(a), Self::Track(b)) => a.id == b.id,
+            _ => false,
+        }
+    }
+
+    fn viewed_track(&self) -> Option<&Track> {
+        match self {
+            Self::Track(track) => Some(track),
+            _ => None,
+        }
+    }
+}
+
+impl PartialEq for Page {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_route(other)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ContentRow {
     Track(usize),
     Playlist(PlaylistSource, usize),
-    Artist(bool, usize),
+    Artist(ArtistSource, usize),
     Comment(usize),
 }
 
@@ -99,19 +294,30 @@ enum PlaylistSource {
     Artist,
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct ContentCounts {
+    tracks: usize,
+    playlists: usize,
+    artist_playlists: usize,
+    following: usize,
+    search_users: usize,
+    search_playlists: usize,
+    viewed_comments: usize,
+}
+
 #[derive(Clone, PartialEq)]
 struct ContentRevision {
     page: Page,
-    library_tab: &'static str,
-    search_tab: &'static str,
-    artist_tab: &'static str,
+    library_tab: LibraryTab,
+    search_tab: SearchTab,
+    artist_tab: ArtistTab,
     request_generation: Generation,
     view_generation: Generation,
     view_loading: bool,
     loading: bool,
     signed_in: bool,
     status: Option<String>,
-    lengths: [usize; 7],
+    counts: ContentCounts,
 }
 
 impl ContentRevision {
@@ -159,11 +365,10 @@ fn update_content_list(
 #[derive(Clone)]
 struct BrowseState {
     page: Page,
-    viewed_track: Option<Track>,
     viewed_favorites_generation: Option<Generation>,
-    library_tab: &'static str,
-    search_tab: &'static str,
-    artist_tab: &'static str,
+    library_tab: LibraryTab,
+    search_tab: SearchTab,
+    artist_tab: ArtistTab,
     title: String,
     tracks: Vec<Track>,
     artist_playlists: Vec<Playlist>,
@@ -177,11 +382,10 @@ impl Default for BrowseState {
     fn default() -> Self {
         Self {
             page: Page::Home,
-            viewed_track: None,
             viewed_favorites_generation: None,
-            library_tab: "Favorites",
-            search_tab: "Tracks",
-            artist_tab: "All",
+            library_tab: LibraryTab::default(),
+            search_tab: SearchTab::default(),
+            artist_tab: ArtistTab::default(),
             title: String::new(),
             tracks: Vec::new(),
             artist_playlists: Vec::new(),
@@ -201,7 +405,7 @@ struct NavigationSnapshot {
 
 #[derive(Default)]
 struct SessionState {
-    token: String,
+    token: Option<OAuthToken>,
     user: Option<User>,
     playlists: Vec<Playlist>,
     back_stack: Vec<NavigationSnapshot>,
@@ -212,8 +416,8 @@ struct SessionState {
     viewed_comments: Vec<Comment>,
     view_loading: bool,
     queue: Vec<Track>,
-    queue_collection: Option<String>,
-    pending_collection: Option<String>,
+    queue_collection: Option<PlaylistId>,
+    pending_collection: Option<PlaylistId>,
     queue_favorites_generation: Option<Generation>,
     session_history: Vec<Track>,
     queue_index: usize,
@@ -273,11 +477,10 @@ impl SoundCumulus {
         }
     }
 
-    fn artist_at(&self, following: bool, index: usize) -> Option<&User> {
-        if following {
-            self.browse.following.get(index)
-        } else {
-            self.browse.search_users.get(index)
+    fn artist_at(&self, source: ArtistSource, index: usize) -> Option<&User> {
+        match source {
+            ArtistSource::Following => self.browse.following.get(index),
+            ArtistSource::Search => self.browse.search_users.get(index),
         }
     }
 
@@ -445,42 +648,48 @@ impl SoundCumulus {
                     rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
                 }
             }
-            Page::Search if self.browse.search_tab == "Tracks" => {
-                if !self.browse.loading {
+            Page::Search => match self.browse.search_tab {
+                SearchTab::Tracks if !self.browse.loading => {
                     rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
                 }
-            }
-            Page::Search if self.browse.search_tab == "Artists" => {
-                rows.extend(
-                    (0..self.browse.search_users.len()).map(|ix| ContentRow::Artist(false, ix)),
-                );
-            }
-            Page::Search => rows.extend(
-                (0..self.browse.search_playlists.len())
-                    .map(|ix| ContentRow::Playlist(PlaylistSource::Search, ix)),
-            ),
-            Page::Library if matches!(self.browse.library_tab, "Favorites" | "History") => {
-                if !self.browse.loading || self.browse.library_tab == "Favorites" {
+                SearchTab::Tracks => {}
+                SearchTab::Artists => rows.extend(
+                    (0..self.browse.search_users.len())
+                        .map(|ix| ContentRow::Artist(ArtistSource::Search, ix)),
+                ),
+                SearchTab::Playlists => rows.extend(
+                    (0..self.browse.search_playlists.len())
+                        .map(|ix| ContentRow::Playlist(PlaylistSource::Search, ix)),
+                ),
+            },
+            Page::Library => match self.browse.library_tab {
+                LibraryTab::Favorites => {
                     rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
                 }
-            }
-            Page::Library if self.browse.library_tab == "Following" => {
-                rows.extend(
-                    (0..self.browse.following.len()).map(|ix| ContentRow::Artist(true, ix)),
-                );
-            }
-            Page::Library => rows.extend(
-                self.session
-                    .playlists
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, item)| match self.browse.library_tab {
-                        "Albums" => item.is_album,
-                        "Stations" => item.kind == "system-playlist",
-                        _ => !item.is_album && item.kind != "system-playlist",
-                    })
-                    .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Library, ix)),
-            ),
+                LibraryTab::History if !self.browse.loading => {
+                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
+                }
+                LibraryTab::History => {}
+                LibraryTab::Following => rows.extend(
+                    (0..self.browse.following.len())
+                        .map(|ix| ContentRow::Artist(ArtistSource::Following, ix)),
+                ),
+                LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Stations => {
+                    let target_kind = match self.browse.library_tab {
+                        LibraryTab::Albums => PlaylistKind::Album,
+                        LibraryTab::Stations => PlaylistKind::SystemPlaylist,
+                        _ => PlaylistKind::Playlist,
+                    };
+                    rows.extend(
+                        self.session
+                            .playlists
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, item)| item.kind == target_kind)
+                            .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Library, ix)),
+                    );
+                }
+            },
             Page::Artist(_) => {
                 rows.extend(
                     self.browse
@@ -488,19 +697,22 @@ impl SoundCumulus {
                         .iter()
                         .enumerate()
                         .filter(|(_, item)| match self.browse.artist_tab {
-                            "Albums" => item.is_album,
-                            "Playlists" => !item.is_album,
-                            "All" | "Reposts" => true,
-                            _ => false,
+                            ArtistTab::Albums => item.is_album(),
+                            ArtistTab::Playlists => !item.is_album(),
+                            ArtistTab::All | ArtistTab::Reposts => true,
+                            ArtistTab::PopularTracks | ArtistTab::Tracks => false,
                         })
                         .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Artist, ix)),
                 );
-                if !matches!(self.browse.artist_tab, "Albums" | "Playlists") && !self.browse.loading
+                if !matches!(
+                    self.browse.artist_tab,
+                    ArtistTab::Albums | ArtistTab::Playlists
+                ) && !self.browse.loading
                 {
                     rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
                 }
             }
-            Page::Track => {
+            Page::Track(_) => {
                 rows.extend((0..self.session.viewed_comments.len()).map(ContentRow::Comment));
             }
         }
@@ -519,15 +731,15 @@ impl SoundCumulus {
             loading: self.browse.loading,
             signed_in: self.session.user.is_some(),
             status: self.session.status.clone(),
-            lengths: [
-                self.browse.tracks.len(),
-                self.session.playlists.len(),
-                self.browse.artist_playlists.len(),
-                self.browse.following.len(),
-                self.browse.search_users.len(),
-                self.browse.search_playlists.len(),
-                self.session.viewed_comments.len(),
-            ],
+            counts: ContentCounts {
+                tracks: self.browse.tracks.len(),
+                playlists: self.session.playlists.len(),
+                artist_playlists: self.browse.artist_playlists.len(),
+                following: self.browse.following.len(),
+                search_users: self.browse.search_users.len(),
+                search_playlists: self.browse.search_playlists.len(),
+                viewed_comments: self.session.viewed_comments.len(),
+            },
         };
         if self.content_revision.as_ref() == Some(&revision) {
             return;
@@ -551,12 +763,10 @@ impl SoundCumulus {
         self.content_revision = Some(revision);
     }
 
-    fn sync_login_visibility(&self, cx: &App) {
-        if let Some(login) = &self.login {
-            login.set_visible(
-                self.browse.page == Page::Home && self.session.user.is_none(),
-                cx,
-            );
+    fn sync_login_visibility(&mut self, cx: &App) {
+        let visible = self.browse.page == Page::Home && self.session.user.is_none();
+        if let Some(login) = &mut self.login {
+            login.set_visible(visible, cx);
         }
     }
 }
@@ -564,12 +774,27 @@ impl SoundCumulus {
 #[cfg(test)]
 mod tests {
     use super::keyboard::{advance_selection, shortcut_bindings};
-    use super::{ContentRevision, ContentRow, Generation, Page, update_content_list};
+    use super::{
+        ArtistTab, ContentCounts, ContentRevision, ContentRow, Generation, LibraryTab, Page,
+        SearchTab, update_content_list,
+    };
     use gpui_kit::{ListAlignment, ListOffset, ListState, px};
 
     #[test]
     fn shortcut_bindings_parse_cleanly() {
         assert!(!shortcut_bindings().is_empty());
+    }
+
+    #[test]
+    fn tab_enums_step_within_bounds() {
+        assert_eq!(LibraryTab::Favorites.step(false), None);
+        assert_eq!(
+            LibraryTab::Favorites.step(true),
+            Some(LibraryTab::Playlists)
+        );
+        assert_eq!(LibraryTab::History.step(true), None);
+        assert_eq!(SearchTab::Tracks.step(true), Some(SearchTab::Artists));
+        assert_eq!(ArtistTab::Reposts.step(true), None);
     }
 
     #[test]
@@ -587,16 +812,19 @@ mod tests {
     fn appending_favorites_preserves_scroll_and_new_search_resets_it() {
         let revision = ContentRevision {
             page: Page::Library,
-            library_tab: "Favorites",
-            search_tab: "Tracks",
-            artist_tab: "All",
+            library_tab: LibraryTab::Favorites,
+            search_tab: SearchTab::Tracks,
+            artist_tab: ArtistTab::All,
             request_generation: Generation(4),
             view_generation: Generation(0),
             view_loading: false,
             loading: true,
             signed_in: true,
             status: None,
-            lengths: [150, 0, 0, 0, 0, 0, 0],
+            counts: ContentCounts {
+                tracks: 150,
+                ..ContentCounts::default()
+            },
         };
         let original: Vec<_> = (0..150).map(ContentRow::Track).collect();
         let more: Vec<_> = (0..300).map(ContentRow::Track).collect();
@@ -608,7 +836,7 @@ mod tests {
         });
 
         let mut appended = revision.clone();
-        appended.lengths[0] = 300;
+        appended.counts.tracks = 300;
         appended.loading = false;
         update_content_list(&state, Some(&revision), &appended, &original, &more);
         assert_eq!(state.item_count(), 301);

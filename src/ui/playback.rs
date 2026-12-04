@@ -1,7 +1,7 @@
 use super::catalog::fetch_track_details;
-use super::{Generation, Page, PlaybackState, SoundCumulus};
-use crate::api::{self, Track};
-use crate::player::{self, PreparedStream};
+use super::{Generation, LibraryTab, Page, PlaybackState, SoundCumulus};
+use crate::audio::{self, PlayerError, PreparedStream};
+use crate::soundcloud::{self, OAuthToken, PlaylistId, Track};
 use conv::{ConvUtil as _, FloatError, UnwrapOrInf as _};
 use gpui_kit::{Context, Window};
 
@@ -34,13 +34,13 @@ impl SoundCumulus {
         self.session
             .selected
             .as_ref()
-            .is_some_and(|selected| selected.key() == track.key())
+            .is_some_and(|selected| selected.id == track.id)
     }
 
     pub(super) fn viewed_is_selected(&self) -> bool {
         self.browse
-            .viewed_track
-            .as_ref()
+            .page
+            .viewed_track()
             .is_some_and(|viewed| self.track_is_selected(viewed))
     }
 
@@ -58,7 +58,7 @@ impl SoundCumulus {
     }
 
     pub(super) fn ensure_viewed_track_playing(&mut self, cx: &mut Context<Self>) {
-        if let Some(track) = self.browse.viewed_track.clone()
+        if let Some(track) = self.browse.page.viewed_track().cloned()
             && !self.track_is_selected(&track)
         {
             self.play_from_list(track, cx);
@@ -87,25 +87,26 @@ impl SoundCumulus {
         }
     }
 
-    pub(super) fn toggle_playlist(&mut self, key: &str, cx: &mut Context<Self>) {
-        if self.session.pending_collection.as_deref() == Some(key) {
+    pub(super) fn toggle_playlist(&mut self, id: &PlaylistId, cx: &mut Context<Self>) {
+        if self.session.pending_collection.as_ref() == Some(id) {
             self.cancel_pending_collection();
             cx.notify();
             return;
         }
-        if self.session.queue_collection.as_deref() == Some(key) && self.session.selected.is_some()
-        {
+        if self.session.queue_collection.as_ref() == Some(id) && self.session.selected.is_some() {
             self.toggle_playback(cx);
             return;
         }
+        let Some(token) = self.require_token(cx) else {
+            return;
+        };
         let generation = self.collection_generation.bump();
-        let key = key.to_owned();
-        self.session.pending_collection = Some(key.clone());
+        let playlist_id = id.clone();
+        self.session.pending_collection = Some(playlist_id.clone());
         self.session.status = None;
-        let token = self.session.token.clone();
         Self::spawn_bg(
             cx,
-            move || api::playlist(&token, &key),
+            move || soundcloud::playlist(&token, &playlist_id),
             move |this, result, cx| {
                 if this.collection_generation != generation {
                     return;
@@ -114,7 +115,7 @@ impl SoundCumulus {
                 match result {
                     Ok(playlist) => {
                         if let Some(first_track) = playlist.tracks.first().cloned() {
-                            this.session.queue_collection = Some(playlist.key());
+                            this.session.queue_collection = Some(playlist.id);
                             this.session.queue_favorites_generation = None;
                             this.session.queue = playlist.tracks;
                             this.session.queue_index = 0;
@@ -125,7 +126,7 @@ impl SoundCumulus {
                                 Some("This playlist has no playable tracks.".into());
                         }
                     }
-                    Err(error) => this.session.status = Some(error),
+                    Err(error) => this.session.status = Some(error.to_string()),
                 }
                 cx.notify();
             },
@@ -141,34 +142,24 @@ impl SoundCumulus {
         }
         self.session.queue_collection = None;
         self.session.queue_favorites_generation = (self.browse.page == Page::Library
-            && self.browse.library_tab == "Favorites"
+            && self.browse.library_tab == LibraryTab::Favorites
             && self.browse.loading)
             .then_some(self.request_generation)
             .or_else(|| {
-                (self.browse.page == Page::Track
+                (matches!(self.browse.page, Page::Track(_))
                     && self.browse.viewed_favorites_generation == Some(self.request_generation))
                 .then_some(self.request_generation)
             });
-        if self
-            .browse
-            .tracks
-            .iter()
-            .any(|item| item.key() == track.key())
-        {
+        if self.browse.tracks.iter().any(|item| item.id == track.id) {
             self.session.queue = self.browse.tracks.clone();
-        } else if !self
-            .session
-            .queue
-            .iter()
-            .any(|item| item.key() == track.key())
-        {
+        } else if !self.session.queue.iter().any(|item| item.id == track.id) {
             self.session.queue = vec![track.clone()];
         }
         self.session.queue_index = self
             .session
             .queue
             .iter()
-            .position(|item| item.key() == track.key())
+            .position(|item| item.id == track.id)
             .unwrap_or(0);
         self.session
             .play_order
@@ -179,9 +170,9 @@ impl SoundCumulus {
     fn finish_stream_load(
         &mut self,
         generation: Generation,
-        result: Result<PreparedStream, String>,
+        result: Result<PreparedStream, PlayerError>,
         history_track: Track,
-        history_token: String,
+        history_token: OAuthToken,
         cx: &mut Context<Self>,
     ) {
         if self.play_generation != generation {
@@ -213,9 +204,9 @@ impl SoundCumulus {
                     }
                     self.record_track_play(history_track, history_token, cx);
                 }
-                Err(error) => self.session.status = Some(error),
+                Err(error) => self.session.status = Some(error.to_string()),
             },
-            Err(error) => self.session.status = Some(error),
+            Err(error) => self.session.status = Some(error.to_string()),
         }
         cx.notify();
     }
@@ -223,24 +214,24 @@ impl SoundCumulus {
     fn record_track_play(
         &mut self,
         history_track: Track,
-        history_token: String,
+        history_token: OAuthToken,
         cx: &Context<Self>,
     ) {
         self.session
             .session_history
-            .retain(|track| track.key() != history_track.key());
+            .retain(|track| track.id != history_track.id);
         self.session
             .session_history
             .insert(0, history_track.clone());
         let auth_generation = self.auth_generation;
         Self::spawn_bg(
             cx,
-            move || api::record_play(&history_token, &history_track),
+            move || soundcloud::record_play(&history_token, &history_track),
             move |this, result, cx| {
                 if this.auth_generation == auth_generation
                     && let Err(error) = result
                 {
-                    this.session.status = Some(error);
+                    this.session.status = Some(error.to_string());
                     cx.notify();
                 }
             },
@@ -248,7 +239,10 @@ impl SoundCumulus {
     }
 
     pub(super) fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
-        if self.browse.page == Page::Track
+        let Some(token) = self.require_token(cx) else {
+            return;
+        };
+        if matches!(self.browse.page, Page::Track(_))
             && self.viewed_is_selected()
             && !self.track_is_selected(&track)
         {
@@ -259,6 +253,7 @@ impl SoundCumulus {
         self.session.comments.clear();
         self.session.waveform.clear();
         self.session.position = 0.;
+        self.comment_timeline.set_timestamps(std::iter::empty());
         self.comment_timeline.reset(0);
         self.session.playback = PlaybackState::Loading {
             play_when_ready: true,
@@ -266,7 +261,6 @@ impl SoundCumulus {
         self.session.pending_seek = None;
         self.session.status = None;
         let generation = self.play_generation.bump();
-        let token = self.session.token.clone();
         self.player
             .set_volume(self.volume_slider.read(cx).value().end());
         let details_track = track.clone();
@@ -276,6 +270,12 @@ impl SoundCumulus {
             move || fetch_track_details(&details_token, &details_track),
             move |this, (waveform, comments), cx| {
                 if this.play_generation == generation {
+                    this.comment_timeline.set_timestamps(
+                        comments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ix, comment)| comment.timestamp.map(|ts| (ix, ts))),
+                    );
                     this.session.waveform = waveform;
                     this.session.comments = comments;
                     cx.notify();
@@ -286,7 +286,7 @@ impl SoundCumulus {
         let history_token = token.clone();
         Self::spawn_bg(
             cx,
-            move || player::prepare_track_stream(&token, &track),
+            move || audio::prepare_track_stream(&token, &track),
             move |this, result, cx| {
                 this.finish_stream_load(generation, result, history_track, history_token, cx);
             },
@@ -402,9 +402,9 @@ impl SoundCumulus {
     }
 
     fn tick_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.player.failed() {
+        if let Some(error) = self.player.failure_error() {
             self.session.playback = PlaybackState::Paused;
-            self.session.status = Some("SoundCloud couldn’t play this track.".into());
+            self.session.status = Some(error.to_string());
             cx.notify();
             return;
         }
@@ -412,7 +412,6 @@ impl SoundCumulus {
         self.comment_timeline.update(
             seconds_to_ms(self.session.position),
             self.timeline_epoch.elapsed(),
-            &self.session.comments,
         );
         let ratio = self
             .session
@@ -441,7 +440,7 @@ impl SoundCumulus {
     }
 
     fn tick_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browse.viewed_track.is_some()
+        if self.browse.page.viewed_track().is_some()
             && !self.viewed_is_selected()
             && self.detail_seek_slider.read(cx).value().end() != 0.
         {
@@ -453,8 +452,8 @@ impl SoundCumulus {
             && self.viewed_is_selected()
             && let Some(duration) = self
                 .browse
-                .viewed_track
-                .as_ref()
+                .page
+                .viewed_track()
                 .and_then(|track| track.duration)
                 .filter(|&d| d > 0)
         {

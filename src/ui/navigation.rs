@@ -1,5 +1,5 @@
-use super::{NavigationSnapshot, Page, SoundCumulus};
-use crate::api::{self, Playlist, Track, User};
+use super::{ArtistTab, LibraryTab, NavigationSnapshot, Page, SoundCumulus};
+use crate::soundcloud::{self, Playlist, Track, User};
 use gpui_kit::{App, Context, ListOffset, Window};
 
 impl SoundCumulus {
@@ -24,18 +24,20 @@ impl SoundCumulus {
 
     fn load_library_tab(&mut self, cx: &mut Context<Self>) {
         match self.browse.library_tab {
-            "Favorites" => self.load_favorites(cx),
-            "Following" => self.load_following(cx),
-            "History" => self.load_tracks("History".into(), |token| api::history(&token), cx),
-            _ => {}
+            LibraryTab::Favorites => self.load_favorites(cx),
+            LibraryTab::Following => self.load_following(cx),
+            LibraryTab::History => {
+                self.load_tracks("History".into(), |token| soundcloud::history(&token), cx);
+            }
+            LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Stations => {}
         }
     }
 
     fn load_current_page(&mut self, reload_collections: bool, cx: &mut Context<Self>) {
         match self.browse.page.clone() {
-            Page::Feed => self.load_tracks("Feed".into(), |token| api::feed(&token), cx),
+            Page::Feed => self.load_tracks("Feed".into(), |token| soundcloud::feed(&token), cx),
             Page::Home if self.session.user.is_some() => {
-                self.load_tracks("Feed".into(), |token| api::feed(&token), cx);
+                self.load_tracks("Feed".into(), |token| soundcloud::feed(&token), cx);
             }
             Page::Search
                 if reload_collections || !self.search_input.read(cx).value().trim().is_empty() =>
@@ -48,7 +50,7 @@ impl SoundCumulus {
             }
             Page::Playlist(id) if reload_collections => self.load_tracks(
                 self.browse.title.clone(),
-                move |token| api::playlist(&token, &id).map(|playlist| playlist.tracks),
+                move |token| soundcloud::playlist(&token, &id).map(|playlist| playlist.tracks),
                 cx,
             ),
             _ => {}
@@ -77,15 +79,13 @@ impl SoundCumulus {
         }
         self.request_generation.bump();
         let reload = target.browse.loading;
-        let viewed_track = target.browse.viewed_track.clone();
+        let viewed_track = target.browse.page.viewed_track().cloned();
         self.browse = target.browse;
         self.browse.loading = false;
         self.session.submitted_query.clone_from(&target.query);
         self.search_input
             .update(cx, |input, cx| input.set_value(target.query, window, cx));
-        if self.browse.page == Page::Track
-            && let Some(track) = viewed_track
-        {
+        if let Some(track) = viewed_track {
             self.set_viewed_track(track, cx);
         }
         self.session.status = None;
@@ -98,11 +98,12 @@ impl SoundCumulus {
 
     pub(super) fn open_playlist(&mut self, playlist: Playlist, cx: &mut Context<Self>) {
         self.remember(cx);
-        self.browse.page = Page::Playlist(playlist.key());
+        let id = playlist.id;
+        self.browse.page = Page::Playlist(id.clone());
         self.content_scroll.scroll_to(ListOffset::default());
         self.load_tracks(
-            playlist.title.clone(),
-            move |token| api::playlist(&token, &playlist.key()).map(|p| p.tracks),
+            playlist.title,
+            move |token| soundcloud::playlist(&token, &id).map(|p| p.tracks),
             cx,
         );
     }
@@ -111,16 +112,15 @@ impl SoundCumulus {
         self.remember(cx);
         self.browse.page = Page::Artist(user);
         self.content_scroll.scroll_to(ListOffset::default());
-        self.select_artist_tab("All", cx);
+        self.select_artist_tab(ArtistTab::All, cx);
     }
 
     pub(super) fn open_track(&mut self, track: Track, cx: &mut Context<Self>) {
         self.remember(cx);
         self.browse.viewed_favorites_generation = (self.browse.page == Page::Library
-            && self.browse.library_tab == "Favorites"
+            && self.browse.library_tab == LibraryTab::Favorites
             && self.browse.loading)
             .then_some(self.request_generation);
-        self.browse.page = Page::Track;
         self.content_scroll.scroll_to(ListOffset::default());
         self.set_viewed_track(track, cx);
     }
@@ -139,7 +139,7 @@ impl SoundCumulus {
         cx.notify();
     }
 
-    pub(super) fn select_library_tab(&mut self, tab: &'static str, cx: &mut Context<Self>) {
+    pub(super) fn select_library_tab(&mut self, tab: LibraryTab, cx: &mut Context<Self>) {
         if self.browse.library_tab != tab {
             self.remember(cx);
         }
