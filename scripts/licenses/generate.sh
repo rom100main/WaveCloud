@@ -27,16 +27,13 @@ command -v cargo >/dev/null 2>&1 || fail "cargo not found on PATH"
 ensure_cargo_tool cargo-about "$CARGO_ABOUT_VERSION" --features cli \
     || fail "cannot install cargo-about $CARGO_ABOUT_VERSION"
 
-# 2. Validate the asset manifest.
-python3 "$SCRIPTS_DIR/check_assets.py"
-
-# 3. Sync the cargo-about accepted-license list from deny.toml (single source).
+# 2. Sync the cargo-about accepted-license list from deny.toml (single source).
 python3 "$SCRIPTS_DIR/sync_allowlist.py"
 
-# 4. Render the non-Cargo asset sections.
+# 3. Validate the asset manifest and render the non-Cargo asset sections.
 python3 "$SCRIPTS_DIR/check_assets.py" --emit "$TMP_DIR/assets.md"
 
-# 5. Render the Rust dependency sections.
+# 4. Render the Rust dependency sections.
 cargo about generate --manifest-path "$REPO_ROOT/Cargo.toml" \
     --config "$SCRIPTS_DIR/about.toml" \
     --format handlebars \
@@ -45,21 +42,14 @@ cargo about generate --manifest-path "$REPO_ROOT/Cargo.toml" \
     --output-file "$TMP_DIR/rust.md" \
     "$SCRIPTS_DIR/about.hbs"
 
-# 6. Combine into the final document.
+# 5. Combine into the final document and normalize CRLF line endings
+# from upstream license texts so every generator path produces the same bytes.
 {
     cat "$SCRIPTS_DIR/notices-intro.md"
     printf '\n'
     cat "$TMP_DIR/assets.md"
     printf '\n'
     cat "$TMP_DIR/rust.md"
-} > "$TMP_DIR/notices.md"
-
-# Some upstream license texts contain CRLF line endings. Normalize the final
-# assembled artifact so every generator path produces the same bytes.
-sed 's/\r$//' "$TMP_DIR/notices.md" > "$TMP_DIR/notices.clean.md"
-mv "$TMP_DIR/notices.clean.md" "$TMP_DIR/notices.md"
-
-# 7. Write the committed artifact byte-for-byte.
-cp "$TMP_DIR/notices.md" "$REPO_ROOT/THIRD-PARTY-NOTICES.md"
+} | tr -d '\r' > "$REPO_ROOT/THIRD-PARTY-NOTICES.md"
 
 echo "wrote THIRD-PARTY-NOTICES.md"
