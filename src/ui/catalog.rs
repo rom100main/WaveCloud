@@ -193,13 +193,19 @@ impl SoundCumulus {
         if self.browse.search_tab == "Artists" {
             self.run_request(
                 move |token| api::search_users(&token, &query),
-                |this, users| this.browse.search_users = users,
+                |this, mut users| {
+                    dedup_by_key(&mut users, User::key);
+                    this.browse.search_users = users;
+                },
                 cx,
             );
         } else {
             self.run_request(
                 move |token| api::search_playlists(&token, &query),
-                |this, playlists| this.browse.search_playlists = playlists,
+                |this, mut playlists| {
+                    dedup_by_key(&mut playlists, api::Playlist::key);
+                    this.browse.search_playlists = playlists;
+                },
                 cx,
             );
         }
@@ -213,7 +219,10 @@ impl SoundCumulus {
             .map_or_else(String::new, User::key);
         self.run_request(
             move |token| api::following(&token, &id),
-            |this, users| this.browse.following = users,
+            |this, mut users| {
+                dedup_by_key(&mut users, User::key);
+                this.browse.following = users;
+            },
             cx,
         );
     }
@@ -228,7 +237,10 @@ impl SoundCumulus {
             self.browse.artist_playlists.clear();
             self.run_request(
                 move |token| api::artist_playlists(&token, &id),
-                |this, items| this.browse.artist_playlists = items,
+                |this, mut items| {
+                    dedup_by_key(&mut items, api::Playlist::key);
+                    this.browse.artist_playlists = items;
+                },
                 cx,
             );
         } else if tab == "Reposts" || tab == "All" {

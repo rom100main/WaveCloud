@@ -56,17 +56,14 @@ fn main() {
             ui::init_shortcuts(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // SoundCloud's orange is the product accent; the rest uses semantic theme roles.
-            let theme = gpui_kit::component::Theme::global_mut(cx);
-            theme.primary = rgb(0x00ff_5500).into();
-            theme.primary_hover = rgb(0x00e6_4c00).into();
-            theme.primary_active = rgb(0x00cc_4400).into();
-            theme.button_primary = theme.primary;
-            theme.button_primary_hover = theme.primary_hover;
-            theme.button_primary_active = theme.primary_active;
-            theme.tokens.button_primary = theme.primary.into();
-            theme.tokens.button_primary_hover = theme.primary_hover.into();
-            theme.tokens.button_primary_active = theme.primary_active.into();
-            gpui_kit::component::Theme::sync_base(cx);
+            gpui_kit::component::Theme::update(cx, |theme| {
+                theme.primary = rgb(0x00ff_5500).into();
+                theme.primary_hover = rgb(0x00e6_4c00).into();
+                theme.primary_active = rgb(0x00cc_4400).into();
+                theme.button_primary = theme.primary;
+                theme.button_primary_hover = theme.primary_hover;
+                theme.button_primary_active = theme.primary_active;
+            });
             let options = WindowOptions {
                 #[cfg(target_os = "linux")]
                 app_id: Some("soundcumulus".into()),

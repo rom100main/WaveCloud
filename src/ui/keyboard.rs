@@ -56,17 +56,14 @@ pub(super) fn shortcut_bindings() -> Vec<KeyBinding> {
             ]
         };
     }
+    let nav_list = Some("SoundCumulus && ListNavigation && !Input");
     let mut bindings = vec![
         KeyBinding::new("space", TogglePlayback, list),
         KeyBinding::new("up", MoveSelectionUp, list),
         KeyBinding::new("down", MoveSelectionDown, list),
-        KeyBinding::new(
-            "enter",
-            ActivateSelection,
-            Some("SoundCumulus && ListNavigation && !Input"),
-        ),
-        KeyBinding::new("left", PreviousTab, list),
-        KeyBinding::new("right", NextTab, list),
+        KeyBinding::new("enter", ActivateSelection, nav_list),
+        KeyBinding::new("left", PreviousTab, nav_list),
+        KeyBinding::new("right", NextTab, nav_list),
         KeyBinding::new("alt-left", NavigateBack, app),
         KeyBinding::new("alt-right", NavigateForward, app),
         KeyBinding::new("alt-left", NavigateBack, search),

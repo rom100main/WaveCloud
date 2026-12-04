@@ -4,7 +4,7 @@ use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, h
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, Styled, black, div, img, px,
+    SharedString, Styled, div, img, px,
 };
 
 pub(super) fn count(value: Option<u64>) -> String {
@@ -143,11 +143,10 @@ pub(super) fn playback_artwork(
                 .child(artwork_image(url, size, cx))
                 .child(
                     h_flex()
-                        .id("play-overlay")
                         .absolute()
                         .inset_0()
                         .rounded_md()
-                        .bg(black().opacity(0.45))
+                        .bg(cx.theme().background.opacity(0.6))
                         .justify_center()
                         .opacity(0.)
                         .group_hover(group, |style| style.opacity(1.))

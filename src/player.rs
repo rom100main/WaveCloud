@@ -7,7 +7,6 @@ use crate::api::{self, AudioStream, Track};
 
 const PREBUFFER_BYTES: usize = 64 * 1024;
 const CHUNK_BYTES: usize = 32 * 1024;
-const AUDIO_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum StreamState {
@@ -151,9 +150,16 @@ impl Seek for StreamingReader {
     }
 }
 
-fn fetch(url: &str) -> Result<reqwest::blocking::Response, String> {
+fn fetch_audio(url: &str) -> Result<reqwest::blocking::Response, String> {
     api::send_checked(
-        api::http_client()?.get(url).timeout(AUDIO_TIMEOUT),
+        api::audio_http_client()?.get(url),
+        "SoundCloud couldn’t play this track",
+    )
+}
+
+fn fetch_playlist(url: &str) -> Result<reqwest::blocking::Response, String> {
+    api::send_checked(
+        api::http_client()?.get(url),
         "SoundCloud couldn’t play this track",
     )
 }
@@ -192,7 +198,7 @@ fn parse_m3u8(base_url: &str, body: &str) -> Result<(bool, Vec<String>), String>
 }
 
 fn fetch_m3u8(url: &str) -> Result<(bool, Vec<String>), String> {
-    let response = fetch(url)?;
+    let response = fetch_playlist(url)?;
     let final_url = response.url().as_str().to_owned();
     let body = response
         .text()
@@ -243,7 +249,7 @@ fn start_stream(
         buffer.set_status(StreamState::Eof);
     } else {
         let worker = Arc::clone(&buffer);
-        let _ = std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("soundcumulus-audio".into())
             .spawn(move || {
                 while worker.status() == StreamState::Active {
@@ -260,7 +266,12 @@ fn start_stream(
                         }
                     }
                 }
-            });
+            })
+            .is_err()
+        {
+            buffer.set_status(StreamState::Cancelled);
+            return Err("Couldn’t start audio download worker.".into());
+        }
     }
 
     let known_len = total_len.or_else(|| buffer.final_len());
@@ -295,14 +306,14 @@ fn prepare_stream(stream: &AudioStream) -> Result<PreparedStream, String> {
             let Some(segment_url) = segments.next() else {
                 return Ok(None);
             };
-            let bytes = fetch(&segment_url)?
+            let bytes = fetch_playlist(&segment_url)?
                 .bytes()
                 .map(|b| b.to_vec())
                 .map_err(|_| "Couldn’t read audio data.".to_owned())?;
             Ok(Some(bytes))
         });
     }
-    let mut response = fetch(&stream.url)?;
+    let mut response = fetch_audio(&stream.url)?;
     let total_len = response.content_length();
     start_stream(total_len, &stream.mime_type, move || {
         let mut chunk = vec![0_u8; CHUNK_BYTES];
@@ -436,18 +447,21 @@ impl Player {
         }
     }
 
-    fn buffer_failed(&self) -> bool {
-        self.buffer
-            .as_deref()
-            .is_some_and(|buffer| buffer.status() == StreamState::Failed)
+    fn buffer_status(&self) -> Option<StreamState> {
+        self.buffer.as_deref().map(SharedBuffer::status)
     }
 
     pub fn failed(&self) -> bool {
-        self.buffer_failed() && self.output.as_ref().is_some_and(rodio::Player::empty)
+        self.output.as_ref().is_some_and(rodio::Player::empty)
+            && matches!(
+                self.buffer_status(),
+                Some(StreamState::Failed | StreamState::Active)
+            )
     }
 
     pub fn finished(&self) -> bool {
-        !self.buffer_failed() && self.output.as_ref().is_some_and(rodio::Player::empty)
+        self.output.as_ref().is_some_and(rodio::Player::empty)
+            && self.buffer_status() == Some(StreamState::Eof)
     }
 
     pub fn seek(&mut self, seconds: f64) {

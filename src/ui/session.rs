@@ -15,7 +15,7 @@ impl SoundCumulus {
             }
         }
         self.session.status = None;
-        cx.spawn(async move |this, cx| {
+        self.login_poll_task = Some(cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(std::time::Duration::from_secs(2))
@@ -29,6 +29,7 @@ impl SoundCumulus {
                             && let Some(token) = login.oauth_token(cx)
                         {
                             this.login = None;
+                            this.login_poll_task = None;
                             this.connect(token, cx);
                             return false;
                         }
@@ -39,12 +40,12 @@ impl SoundCumulus {
                     break;
                 }
             }
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
     fn connect(&mut self, token: String, cx: &mut Context<Self>) {
+        let generation = self.auth_generation.bump();
         self.browse.loading = true;
         self.session.status = None;
         cx.notify();
@@ -55,7 +56,10 @@ impl SoundCumulus {
                 let playlists = api::playlists(&token)?;
                 Ok::<_, String>((token, user, playlists))
             },
-            |this, result, cx| {
+            move |this, result, cx| {
+                if this.auth_generation != generation {
+                    return;
+                }
                 this.browse.loading = false;
                 match result {
                     Ok((token, user, mut playlists)) => {
@@ -74,9 +78,11 @@ impl SoundCumulus {
     }
 
     pub(super) fn sign_out(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.login_poll_task = None;
         self.login = None;
         LoginView::clear_session(window, cx);
         self.player.stop();
+        self.auth_generation.bump();
         self.play_generation.bump();
         self.request_generation.bump();
         self.collection_generation.bump();

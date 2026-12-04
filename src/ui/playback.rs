@@ -232,11 +232,14 @@ impl SoundCumulus {
         self.session
             .session_history
             .insert(0, history_track.clone());
+        let auth_generation = self.auth_generation;
         Self::spawn_bg(
             cx,
             move || api::record_play(&history_token, &history_track),
-            |this, result, cx| {
-                if let Err(error) = result {
+            move |this, result, cx| {
+                if this.auth_generation == auth_generation
+                    && let Err(error) = result
+                {
                     this.session.status = Some(error);
                     cx.notify();
                 }

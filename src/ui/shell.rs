@@ -131,7 +131,7 @@ impl SoundCumulus {
                         Some(
                             div().pb_1().child(
                                 keyboard_left_button(
-                                    SharedString::from(format!("queue-{}", track.key())),
+                                    SharedString::from(format!("queue-{index}-{}", track.key())),
                                     track.title.clone(),
                                     focused,
                                     cx,

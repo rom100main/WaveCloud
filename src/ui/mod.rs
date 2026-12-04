@@ -22,7 +22,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     App, AppContext, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState,
-    Subscription, UniformListScrollHandle, Window, px,
+    Subscription, Task, UniformListScrollHandle, Window, px,
 };
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -82,11 +82,6 @@ enum Page {
     Playlist(String),
     Artist(User),
     Track,
-}
-impl PartialEq for User {
-    fn eq(&self, other: &Self) -> bool {
-        self.key() == other.key()
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -244,7 +239,9 @@ pub struct SoundCumulus {
     content_rows: Vec<ContentRow>,
     content_revision: Option<ContentRevision>,
     _content_subscription: Subscription,
+    _focus_lost_subscription: Subscription,
     login: Option<LoginView>,
+    login_poll_task: Option<Task<()>>,
     search_input: Entity<InputState>,
     _search_subscription: Subscription,
     seek_slider: Entity<SliderState>,
@@ -264,6 +261,7 @@ pub struct SoundCumulus {
     collection_generation: Generation,
     play_generation: Generation,
     view_generation: Generation,
+    auth_generation: Generation,
 }
 
 impl SoundCumulus {
@@ -393,6 +391,12 @@ impl SoundCumulus {
             this.sync_content_rows();
             this.sync_login_visibility(cx);
         });
+        let focus_lost_subscription = cx.on_focus_lost(window, |this, window, cx| {
+            let target = window
+                .focus_lost_restore_target(cx)
+                .unwrap_or_else(|| this.keyboard_focus.clone());
+            target.focus(window, cx);
+        });
         Self {
             keyboard_focus,
             keyboard_region: KeyboardRegion::Content,
@@ -406,14 +410,16 @@ impl SoundCumulus {
             content_rows: Vec::new(),
             content_revision: None,
             _content_subscription: content_subscription,
+            _focus_lost_subscription: focus_lost_subscription,
             login: None,
+            login_poll_task: None,
             search_input,
             _search_subscription: search_subscription,
             seek_slider,
             detail_seek_slider,
             _detail_seek_subscription: detail_seek_subscription,
-            player_seek_focus: cx.focus_handle(),
-            detail_seek_focus: cx.focus_handle(),
+            player_seek_focus: cx.focus_handle().tab_stop(true),
+            detail_seek_focus: cx.focus_handle().tab_stop(true),
             comment_timeline: CommentTimeline::default(),
             timeline_epoch: std::time::Instant::now(),
             volume_slider,
@@ -426,6 +432,7 @@ impl SoundCumulus {
             collection_generation: Generation::default(),
             play_generation: Generation::default(),
             view_generation: Generation::default(),
+            auth_generation: Generation::default(),
         }
     }
 

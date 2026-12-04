@@ -8,7 +8,8 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::StyledExt;
 use gpui_kit::base::slider::{Slider as WaveSlider, SliderIndicator, SliderThumb, SliderTrack};
 use gpui_kit::component::{
-    ActiveTheme, button::Button, button::ButtonVariants, h_flex, slider::Slider, v_flex,
+    ActiveTheme, ThemeStyled, button::Button, button::ButtonVariants, h_flex, slider::Slider,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
@@ -212,7 +213,8 @@ impl SoundCumulus {
             .child(Self::comment_row(comment, index, "popup", cx))
             .with_animation(
                 SharedString::from(format!(
-                    "comment-{index}-{}",
+                    "comment-{}-{index}-{}",
+                    self.play_generation.0,
                     if closing { "out" } else { "in" }
                 )),
                 Animation::new(std::time::Duration::from_millis(180)),
@@ -276,7 +278,7 @@ impl SoundCumulus {
             .flex_shrink_0()
             .when(
                 focus.is_focused(window) && window.last_input_was_keyboard(),
-                |wave| wave.border_1().border_color(cx.theme().ring),
+                |wave| wave.focus_ring_style(window, cx),
             )
             .child(
                 WaveSlider::new(state)
