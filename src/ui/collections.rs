@@ -1,12 +1,12 @@
 use super::SoundCumulus;
 use super::components::{
-    artwork_button, count, keyboard_left_button, left_button, muted_left_button, playback_artwork,
+    artwork_button, count, keyboard_left_button, media_row, muted_left_button, playback_artwork,
     time,
 };
 use crate::api::{Playlist, Track, User};
-use gpui_kit::component::ActiveTheme;
+use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{AnyElement, Context, IntoElement, ParentElement, SharedString, Styled, div, px};
+use gpui_kit::{AnyElement, Context, ParentElement, SharedString, Styled, px};
 
 fn playlist_artwork_url(playlist: &Playlist) -> Option<&str> {
     playlist
@@ -28,263 +28,143 @@ fn playlist_artwork_url(playlist: &Playlist) -> Option<&str> {
 }
 
 impl SoundCumulus {
-    fn playlist_row(&self, playlist: &Playlist, focused: bool, cx: &Context<Self>) -> AnyElement {
-        let playlist_key = playlist.key();
-        let title_playlist = playlist.clone();
-        let url = playlist_artwork_url(playlist);
-        let creator = playlist.user.clone();
-        let active = self
-            .pending_collection
-            .as_deref()
-            .is_some_and(|key| key == playlist_key)
-            || (self
-                .queue_collection
-                .as_deref()
-                .is_some_and(|key| key == playlist_key)
-                && self.playback.is_active());
-        div()
-            .flex()
-            .items_center()
-            .gap_3()
-            .py_2()
-            .border_b_1()
-            .border_color(cx.theme().border)
-            .child(
-                playback_artwork(
-                    SharedString::from(format!("collection-image-{playlist_key}")),
-                    url,
-                    &playlist.title,
-                    px(48.),
-                    active,
-                    cx,
-                )
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.toggle_playlist(&playlist_key, cx);
-                })),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        keyboard_left_button(
-                            SharedString::from(format!("collection-{}", playlist.key())),
-                            playlist.title.clone(),
-                            focused,
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_playlist(title_playlist.clone(), cx);
-                        })),
-                    )
-                    .when_some(creator, |row, creator| {
-                        row.child(
-                            left_button(
-                                SharedString::from(format!(
-                                    "collection-creator-{}",
-                                    playlist.key()
-                                )),
-                                creator.username.clone(),
-                            )
-                            .text_sm()
-                            .text_color(cx.theme().muted_foreground)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.open_artist(creator.clone(), cx);
-                                },
-                            )),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(cx.theme().muted_foreground)
-                    .child(format!("{} tracks", count(playlist.track_count))),
-            )
-            .into_any_element()
-    }
-
-    pub(super) fn playlist_buttons(
+    pub(super) fn playlist_row(
         &self,
-        items: &[Playlist],
+        playlist: &Playlist,
         focused: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let mut list = div().flex().flex_col().gap_2();
-        if items.is_empty() {
-            list = list.child(div().py_4().text_color(cx.theme().muted_foreground).child(
-                if self.loading {
-                    "Loading…"
-                } else {
-                    "Nothing here yet"
-                },
-            ));
-        }
-        for playlist in items {
-            list = list.child(self.playlist_row(playlist, focused, cx));
-        }
-        list.into_any_element()
+        let playlist_key = playlist.key();
+        let title_playlist = playlist.clone();
+        let creator = playlist.user.clone();
+        let active = self.session.pending_collection.as_deref() == Some(playlist_key.as_str())
+            || (self.session.queue_collection.as_deref() == Some(playlist_key.as_str())
+                && self.session.playback.is_active());
+        let artwork = playback_artwork(
+            SharedString::from(format!("collection-image-{playlist_key}")),
+            playlist_artwork_url(playlist),
+            &playlist.title,
+            px(48.),
+            active,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.toggle_playlist(&playlist_key, cx);
+        }));
+        let middle = v_flex()
+            .child(
+                keyboard_left_button(
+                    SharedString::from(format!("collection-{}", playlist.key())),
+                    playlist.title.clone(),
+                    focused,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_playlist(title_playlist.clone(), cx);
+                })),
+            )
+            .when_some(creator, |row, creator| {
+                row.child(
+                    muted_left_button(
+                        SharedString::from(format!("collection-creator-{}", playlist.key())),
+                        creator.username.clone(),
+                        cx,
+                    )
+                    .text_sm()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_artist(creator.clone(), cx);
+                    })),
+                )
+            });
+        media_row(
+            artwork,
+            middle,
+            format!("{} tracks", count(playlist.track_count)),
+            cx,
+        )
     }
 
-    pub(super) fn artist_list(
-        &self,
-        users: &[User],
+    pub(super) fn artist_row(
+        user: &User,
         namespace: &'static str,
         focused: bool,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let mut list = div().flex().flex_col().gap_1();
-        if users.is_empty() {
-            return list
-                .child(if self.loading {
-                    "Loading…"
-                } else {
-                    "No artists to show"
-                })
-                .into_any_element();
-        }
-        for user in users {
-            let image_user = user.clone();
-            let title_user = user.clone();
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        artwork_button(
-                            SharedString::from(format!("{namespace}-image-{}", user.key())),
-                            user.avatar_url.as_deref(),
-                            format!("Open {}", user.username),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.open_artist(image_user.clone(), cx);
-                        })),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            keyboard_left_button(
-                                SharedString::from(format!("{namespace}-{}", user.key())),
-                                user.username.clone(),
-                                focused,
-                                cx,
-                            )
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.open_artist(title_user.clone(), cx);
-                                },
-                            )),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(format!("{} followers", count(user.followers_count))),
-                    ),
-            );
-        }
-        list.into_any_element()
+        let image_user = user.clone();
+        let title_user = user.clone();
+        let artwork = artwork_button(
+            SharedString::from(format!("{namespace}-image-{}", user.key())),
+            user.avatar_url.as_deref(),
+            format!("Open {}", user.username),
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_artist(image_user.clone(), cx);
+        }));
+        let title = keyboard_left_button(
+            SharedString::from(format!("{namespace}-{}", user.key())),
+            user.username.clone(),
+            focused,
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.open_artist(title_user.clone(), cx);
+        }));
+        media_row(
+            artwork,
+            title,
+            format!("{} followers", count(user.followers_count)),
+            cx,
+        )
     }
 
-    pub(super) fn track_list(
-        &self,
-        tracks: &[Track],
-        focused: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let mut list = div().flex().flex_col().gap_1();
-        if tracks.is_empty() {
-            return list.child(
-                div()
-                    .py_6()
-                    .text_color(cx.theme().muted_foreground)
-                    .child("No tracks to show yet"),
+    pub(super) fn track_row(&self, track: &Track, focused: bool, cx: &Context<Self>) -> AnyElement {
+        let image_track = track.clone();
+        let selected_track = track.clone();
+        let artist = track.user.clone();
+        let stats = format!(
+            "▶ {}   ♡ {}   ◇ {}   ·   {}",
+            count(track.playback_count),
+            count(track.likes_count),
+            count(track.comment_count),
+            time(track.duration)
+        );
+        let artwork = playback_artwork(
+            SharedString::from(format!("track-image-{}", track.key())),
+            track
+                .artwork_url
+                .as_deref()
+                .or(track.user.avatar_url.as_deref()),
+            &track.title,
+            px(48.),
+            self.track_is_active(track),
+            cx,
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.play_from_list(image_track.clone(), cx);
+        }));
+        let middle = v_flex()
+            .child(
+                keyboard_left_button(
+                    SharedString::from(format!("track-{}", track.key())),
+                    track.title.clone(),
+                    focused,
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_track(selected_track.clone(), cx);
+                })),
+            )
+            .child(
+                muted_left_button(
+                    SharedString::from(format!("artist-{}", track.key())),
+                    track.user.username.clone(),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.open_artist(artist.clone(), cx);
+                })),
             );
-        }
-        for track in tracks {
-            let selected_track = track.clone();
-            let artist = track.user.clone();
-            let duration = time(track.duration);
-            let stats = format!(
-                "▶ {}   ♡ {}   ◇ {}   ·   {}",
-                count(track.playback_count),
-                count(track.likes_count),
-                count(track.comment_count),
-                duration
-            );
-            list = list.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(cx.theme().border)
-                    .child({
-                        let image_track = track.clone();
-                        playback_artwork(
-                            SharedString::from(format!("track-image-{}", track.key())),
-                            track
-                                .artwork_url
-                                .as_deref()
-                                .or(track.user.avatar_url.as_deref()),
-                            &track.title,
-                            px(48.),
-                            self.track_is_active(track),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.play_from_list(image_track.clone(), cx);
-                        }))
-                    })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .child(
-                                keyboard_left_button(
-                                    SharedString::from(format!("track-{}", track.key())),
-                                    track.title.clone(),
-                                    focused,
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.open_track(selected_track.clone(), cx);
-                                    },
-                                )),
-                            )
-                            .child(
-                                muted_left_button(
-                                    SharedString::from(format!("artist-{}", track.key())),
-                                    track.user.username.clone(),
-                                    cx,
-                                )
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.open_artist(artist.clone(), cx);
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(cx.theme().muted_foreground)
-                            .child(stats),
-                    ),
-            );
-        }
-        list
+        media_row(artwork, middle, stats, cx)
     }
 }

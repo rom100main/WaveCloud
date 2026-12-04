@@ -19,15 +19,15 @@ impl CommentTimeline {
     }
 
     pub fn update(&mut self, position_ms: u64, now: Duration, comments: &[Comment]) {
-        let previous = self
+        let mut previous = self
             .last_position_ms
             .unwrap_or_else(|| position_ms.saturating_sub(1));
         // A jump means a seek or a track change, not a traversal of every comment in between.
         if position_ms < previous || position_ms.saturating_sub(previous) > 2_000 {
             self.reset(position_ms);
+            previous = self.last_position_ms.unwrap_or(previous);
         }
         let includes_zero = self.last_position_ms.is_none();
-        let previous = self.last_position_ms.unwrap_or(previous);
         let mut crossed: Vec<_> = comments
             .iter()
             .enumerate()

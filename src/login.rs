@@ -9,10 +9,7 @@ const SIGNIN_URL: &str = "https://soundcloud.com/signin";
 
 fn webview_data_dir() -> Option<PathBuf> {
     let dir = dirs::data_local_dir()?.join("SoundCumulus").join("webview");
-    if std::fs::create_dir_all(&dir).is_err() {
-        return None;
-    }
-    Some(dir)
+    std::fs::create_dir_all(&dir).ok().map(|()| dir)
 }
 
 fn is_soundcloud_domain(domain: Option<&str>) -> bool {
@@ -66,13 +63,13 @@ impl LoginView {
             return;
         };
         if let Ok(cookies) = webview.raw().cookies() {
-            for cookie in cookies {
-                if is_soundcloud_domain(cookie.domain()) {
-                    let _ = webview.raw().delete_cookie(&cookie);
-                }
+            for cookie in cookies
+                .into_iter()
+                .filter(|c| is_soundcloud_domain(c.domain()))
+            {
+                let _ = webview.raw().delete_cookie(&cookie);
             }
         }
-        drop(webview);
     }
 }
 

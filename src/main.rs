@@ -60,15 +60,12 @@ fn main() {
             theme.primary = rgb(0x00ff_5500).into();
             theme.primary_hover = rgb(0x00e6_4c00).into();
             theme.primary_active = rgb(0x00cc_4400).into();
-            let orange = theme.primary;
-            let hover = theme.primary_hover;
-            let active = theme.primary_active;
-            theme.button_primary = orange;
-            theme.button_primary_hover = hover;
-            theme.button_primary_active = active;
-            theme.tokens.button_primary = orange.into();
-            theme.tokens.button_primary_hover = hover.into();
-            theme.tokens.button_primary_active = active.into();
+            theme.button_primary = theme.primary;
+            theme.button_primary_hover = theme.primary_hover;
+            theme.button_primary_active = theme.primary_active;
+            theme.tokens.button_primary = theme.primary.into();
+            theme.tokens.button_primary_hover = theme.primary_hover.into();
+            theme.tokens.button_primary_active = theme.primary_active.into();
             gpui_kit::component::Theme::sync_base(cx);
             let options = WindowOptions {
                 #[cfg(target_os = "linux")]

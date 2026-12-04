@@ -1,4 +1,7 @@
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::Value;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 fn optional_id<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
@@ -146,32 +149,69 @@ impl<T> Collection<T> {
     }
 }
 
-fn client() -> Result<reqwest::blocking::Client, String> {
-    reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|e| e.to_string())
+pub fn http_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::blocking::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::blocking::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
 }
-fn get<T: serde::de::DeserializeOwned>(
+
+pub fn send_checked(
+    request: reqwest::blocking::RequestBuilder,
+    context: &str,
+) -> Result<reqwest::blocking::Response, String> {
+    let response = request
+        .send()
+        .map_err(|e| format!("{context}: {}", e.without_url()))?;
+    let status = response.status();
+    if !status.is_success() {
+        return Err(format!("{context} ({status})"));
+    }
+    Ok(response)
+}
+
+fn send_json<T: DeserializeOwned>(
+    request: reqwest::blocking::RequestBuilder,
+    context: &str,
+) -> Result<T, String> {
+    send_checked(request, context)?
+        .json()
+        .map_err(|e| format!("Couldn’t read {context}: {e}"))
+}
+
+fn get<T: DeserializeOwned>(token: &str, path: &str, query: &[(&str, &str)]) -> Result<T, String> {
+    let request = http_client()?
+        .get(format!("https://api-v2.soundcloud.com{path}"))
+        .query(&[("oauth_token", token)])
+        .query(query);
+    send_json(request, "SoundCloud request failed")
+}
+
+fn get_items<T: DeserializeOwned>(
     token: &str,
     path: &str,
     query: &[(&str, &str)],
-) -> Result<T, String> {
-    let response = client()?
-        .get(format!("https://api-v2.soundcloud.com{path}"))
-        .query(&[("oauth_token", token)])
-        .query(query)
-        .send()
-        .map_err(|e| format!("Couldn’t reach SoundCloud: {}", e.without_url()))?;
-    let status = response.status();
-    if !status.is_success() {
-        return Err(format!(
-            "SoundCloud returned {status}. Check your connection or sign in again."
-        ));
-    }
-    response
-        .json()
-        .map_err(|e| format!("Couldn’t read the SoundCloud response: {e}"))
+) -> Result<Vec<T>, String> {
+    get::<Collection<T>>(token, path, query).map(Collection::items)
+}
+
+fn take_field<T: DeserializeOwned>(item: &mut Value, key: &str) -> Option<T> {
+    item.get_mut(key)
+        .map(Value::take)
+        .and_then(|value| serde_json::from_value(value).ok())
+}
+
+fn extract_tracks(items: Vec<Value>) -> Vec<Track> {
+    items
+        .into_iter()
+        .filter_map(|mut item| take_field(&mut item, "track"))
+        .collect()
 }
 fn safe_page_url(mut url: reqwest::Url) -> Result<reqwest::Url, String> {
     if url.scheme() != "https"
@@ -211,27 +251,16 @@ fn visit_pages<T: serde::de::DeserializeOwned>(
     first.query_pairs_mut().append_pair("limit", "150");
     let mut next = Some(first);
     let mut seen = std::collections::HashSet::new();
-    let client = client()?;
+    let client = http_client()?;
     while let Some(url) = next {
         let url = safe_page_url(url)?;
         if !seen.insert(url.clone()) {
             return Err("SoundCloud returned a repeated page.".into());
         }
-        let response = client
-            .get(url)
-            .query(&[("oauth_token", token)])
-            .send()
-            .map_err(|e| format!("Couldn’t reach SoundCloud: {}", e.without_url()))?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "Couldn’t load SoundCloud data: {}",
-                response.status()
-            ));
-        }
-        match response
-            .json::<Collection<T>>()
-            .map_err(|e| format!("Couldn’t read SoundCloud data: {e}"))?
-        {
+        match send_json::<Collection<T>>(
+            client.get(url).query(&[("oauth_token", token)]),
+            "Couldn’t load SoundCloud data",
+        )? {
             Collection::Items(items) => {
                 on_page(items);
                 next = None;
@@ -256,7 +285,7 @@ pub fn me(token: &str) -> Result<User, String> {
     get(token, "/me", &[])
 }
 pub fn search(token: &str, query: &str) -> Result<Vec<Track>, String> {
-    get::<Collection<Track>>(
+    get_items(
         token,
         "/search/tracks",
         &[
@@ -265,26 +294,20 @@ pub fn search(token: &str, query: &str) -> Result<Vec<Track>, String> {
             ("linked_partitioning", "true"),
         ],
     )
-    .map(Collection::items)
 }
 pub fn search_users(token: &str, query: &str) -> Result<Vec<User>, String> {
-    get::<Collection<User>>(token, "/search/users", &[("q", query), ("limit", "50")])
-        .map(Collection::items)
+    get_items(token, "/search/users", &[("q", query), ("limit", "50")])
 }
 pub fn search_playlists(token: &str, query: &str) -> Result<Vec<Playlist>, String> {
-    get::<Collection<Playlist>>(token, "/search/playlists", &[("q", query), ("limit", "50")])
-        .map(Collection::items)
+    get_items(token, "/search/playlists", &[("q", query), ("limit", "50")])
 }
 pub fn playlists(token: &str) -> Result<Vec<Playlist>, String> {
-    let values: Vec<serde_json::Value> = all_pages(token, "/me/library/all")?;
+    let values: Vec<Value> = all_pages(token, "/me/library/all")?;
     Ok(values
         .into_iter()
-        .filter_map(|item| {
-            item.get("playlist")
-                .or_else(|| item.get("system_playlist"))
-                .cloned()
+        .filter_map(|mut item| {
+            take_field(&mut item, "playlist").or_else(|| take_field(&mut item, "system_playlist"))
         })
-        .filter_map(|item| serde_json::from_value(item).ok())
         .collect())
 }
 pub fn playlist(token: &str, id: &str) -> Result<Playlist, String> {
@@ -322,25 +345,15 @@ pub fn playlist(token: &str, id: &str) -> Result<Playlist, String> {
     }
     Ok(playlist)
 }
-fn wrapped_tracks(token: &str, path: &str, field: &str) -> Result<Vec<Track>, String> {
-    let data: Vec<serde_json::Value> = all_pages(token, path)?;
-    Ok(data
-        .into_iter()
-        .filter_map(|value| value.get(field).cloned())
-        .filter_map(|value| serde_json::from_value(value).ok())
-        .collect())
-}
 pub fn feed(token: &str) -> Result<Vec<Track>, String> {
-    let data: Collection<serde_json::Value> = get(token, "/stream", &[("limit", "50")])?;
-    Ok(data
-        .items()
-        .into_iter()
-        .filter_map(|item| item.get("track").cloned())
-        .filter_map(|track| serde_json::from_value(track).ok())
-        .collect())
+    Ok(extract_tracks(get_items(
+        token,
+        "/stream",
+        &[("limit", "50")],
+    )?))
 }
 pub fn history(token: &str) -> Result<Vec<Track>, String> {
-    wrapped_tracks(token, "/me/play-history/tracks", "track")
+    Ok(extract_tracks(all_pages(token, "/me/play-history/tracks")?))
 }
 pub fn favorites_pages(
     token: &str,
@@ -350,14 +363,7 @@ pub fn favorites_pages(
     visit_pages(
         token,
         &format!("/users/{user_id}/track_likes"),
-        |page: Vec<serde_json::Value>| {
-            let tracks = page
-                .into_iter()
-                .filter_map(|value| value.get("track").cloned())
-                .filter_map(|value| serde_json::from_value(value).ok())
-                .collect();
-            on_page(tracks)
-        },
+        |page: Vec<Value>| on_page(extract_tracks(page)),
     )
 }
 pub fn following(token: &str, user_id: &str) -> Result<Vec<User>, String> {
@@ -371,30 +377,22 @@ pub fn artist_stream(
     user_id: &str,
     reposts_only: bool,
 ) -> Result<(Vec<Track>, Vec<Playlist>), String> {
-    let data: Vec<serde_json::Value> = all_pages(token, &format!("/stream/users/{user_id}"))?;
+    let data: Vec<Value> = all_pages(token, &format!("/stream/users/{user_id}"))?;
     let mut tracks = Vec::new();
     let mut playlists = Vec::new();
-    for item in data {
+    for mut item in data {
         if reposts_only
             && !item
                 .get("type")
-                .and_then(|value| value.as_str())
+                .and_then(Value::as_str)
                 .is_some_and(|kind| kind.ends_with("-repost"))
         {
             continue;
         }
-        if let Some(track) = item
-            .get("track")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-        {
+        if let Some(track) = take_field(&mut item, "track") {
             tracks.push(track);
         }
-        if let Some(playlist) = item
-            .get("playlist")
-            .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
-        {
+        if let Some(playlist) = take_field(&mut item, "playlist") {
             playlists.push(playlist);
         }
     }
@@ -417,19 +415,11 @@ pub fn record_play(token: &str, track: &Track) -> Result<(), String> {
     } else {
         track.urn.clone()
     };
-    let response = client()?
+    let request = http_client()?
         .post("https://api-v2.soundcloud.com/me/play-history")
         .query(&[("oauth_token", token)])
-        .json(&serde_json::json!({"track_urn": urn}))
-        .send()
-        .map_err(|_| "Couldn’t update listening history")?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "Couldn’t update listening history ({})",
-            response.status()
-        ));
-    }
-    Ok(())
+        .json(&serde_json::json!({"track_urn": urn}));
+    send_checked(request, "Couldn’t update listening history").map(|_| ())
 }
 fn transcoding_priority(t: &Transcoding) -> Option<u8> {
     let hq = t.quality == "hq";
@@ -471,14 +461,12 @@ pub fn resolve_transcoding(
         url: String,
     }
 
-    let url = reqwest::Url::parse(&candidate.url).map_err(|_| "Invalid stream URL")?;
-    if url.scheme() != "https" || url.host_str() != Some("api-v2.soundcloud.com") {
-        return Err("Invalid stream host.".into());
-    }
+    let url =
+        safe_page_url(reqwest::Url::parse(&candidate.url).map_err(|_| "Invalid stream URL")?)?;
     let has_track_auth = url
         .query_pairs()
         .any(|(name, _)| name == "track_authorization");
-    let mut request = client()?.get(url).query(&[("oauth_token", token)]);
+    let mut request = http_client()?.get(url).query(&[("oauth_token", token)]);
     if !has_track_auth
         && let Some(auth) = track
             .authorization
@@ -487,18 +475,7 @@ pub fn resolve_transcoding(
     {
         request = request.query(&[("track_authorization", auth)]);
     }
-    let response = request
-        .send()
-        .map_err(|e| format!("Couldn’t load audio: {}", e.without_url()))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "SoundCloud couldn’t play this track ({})",
-            response.status()
-        ));
-    }
-    let audio: Audio = response
-        .json()
-        .map_err(|e| format!("Couldn’t read audio stream: {e}"))?;
+    let audio: Audio = send_json(request, "SoundCloud couldn’t play this track")?;
     let url = reqwest::Url::parse(&audio.url).map_err(|_| "Invalid audio URL")?;
     if url.scheme() != "https" {
         return Err("Invalid audio URL.".into());
@@ -529,29 +506,21 @@ pub fn waveform(track: &Track) -> Result<Vec<u32>, String> {
     {
         url.set_path(&format!("{base}.json"));
     }
-    let response = client()?
-        .get(url)
-        .send()
-        .map_err(|_| "Couldn’t load waveform")?;
-    if !response.status().is_success() {
-        return Err("Couldn’t load waveform".into());
-    }
-    Ok(response
-        .json::<Waveform>()
-        .map_err(|_| "Couldn’t read waveform")?
-        .samples)
+    Ok(send_json::<Waveform>(http_client()?.get(url), "waveform")?.samples)
+}
+
+fn entity_key(id: Option<u64>, urn: &str) -> String {
+    id.map_or_else(|| urn.to_owned(), |id| id.to_string())
 }
 
 impl User {
     pub fn key(&self) -> String {
-        self.id
-            .map_or_else(|| self.urn.clone(), |id| id.to_string())
+        entity_key(self.id, &self.urn)
     }
 }
 impl Track {
     pub fn key(&self) -> String {
-        self.id
-            .map_or_else(|| self.urn.clone(), |id| id.to_string())
+        entity_key(self.id, &self.urn)
     }
 }
 impl Playlist {
@@ -559,8 +528,7 @@ impl Playlist {
         if self.kind == "system-playlist" && !self.urn.is_empty() {
             return self.urn.clone();
         }
-        self.id
-            .map_or_else(|| self.urn.clone(), |id| id.to_string())
+        entity_key(self.id, &self.urn)
     }
 }
 
@@ -586,49 +554,38 @@ mod tests {
 
     #[test]
     fn parses_paginated_and_legacy_collections() {
-        let page: Result<Collection<Playlist>, _> = serde_json::from_str(
-            r#"{"collection":[{"urn":"soundcloud:playlists:12","title":"Mix"}],"next_href":null}"#,
+        let first_key = |json: &str| {
+            serde_json::from_str::<Collection<Playlist>>(json)
+                .ok()
+                .and_then(|c| c.items().into_iter().next())
+                .map(|p| p.key())
+        };
+        assert_eq!(
+            first_key(r#"{"collection":[{"urn":"soundcloud:playlists:12","title":"Mix"}],"next_href":null}"#).as_deref(),
+            Some("soundcloud:playlists:12")
         );
-        assert!(page.is_ok());
-        if let Ok(page) = page {
-            assert_eq!(
-                page.items().first().map(Playlist::key).as_deref(),
-                Some("soundcloud:playlists:12")
-            );
-        }
-        let legacy: Result<Collection<Playlist>, _> =
-            serde_json::from_str(r#"[{"id":23,"title":"Mix"}]"#);
-        assert!(legacy.is_ok());
-        if let Ok(legacy) = legacy {
-            assert_eq!(
-                legacy.items().first().map(Playlist::key).as_deref(),
-                Some("23")
-            );
-        }
+        assert_eq!(
+            first_key(r#"[{"id":23,"title":"Mix"}]"#).as_deref(),
+            Some("23")
+        );
     }
     #[test]
     fn page_urls_keep_credentials_on_soundcloud() {
-        let input = reqwest::Url::parse(
+        let cleaned = reqwest::Url::parse(
             "https://api-v2.soundcloud.com/me/library/all?cursor=next&oauth_token=old",
+        )
+        .ok()
+        .and_then(|url| safe_page_url(url).ok());
+        assert_eq!(
+            cleaned.as_ref().and_then(reqwest::Url::query),
+            Some("cursor=next")
         );
-        assert!(input.is_ok());
-        if let Ok(input) = input {
-            let output = safe_page_url(input);
-            assert!(output.is_ok());
-            if let Ok(output) = output {
-                assert_eq!(output.query(), Some("cursor=next"));
-            }
-        }
         for url in [
             "https://example.com/steal",
             "http://api-v2.soundcloud.com/me",
             "https://api-v2.soundcloud.com.evil.test/me",
         ] {
-            let parsed = reqwest::Url::parse(url);
-            assert!(parsed.is_ok());
-            if let Ok(parsed) = parsed {
-                assert!(safe_page_url(parsed).is_err());
-            }
+            assert!(reqwest::Url::parse(url).is_ok_and(|u| safe_page_url(u).is_err()));
         }
     }
 

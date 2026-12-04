@@ -60,13 +60,10 @@ impl PlayOrder {
             return Some(current);
         }
         if !self.shuffle {
-            return if let Some(next) = current.checked_add(1).filter(|&next| next < len) {
-                Some(next)
-            } else if self.repeat == RepeatMode::Queue {
-                Some(0)
-            } else {
-                None
-            };
+            return current
+                .checked_add(1)
+                .filter(|&next| next < len)
+                .or_else(|| (self.repeat == RepeatMode::Queue).then_some(0));
         }
 
         self.include_appended(len, current);
@@ -85,7 +82,7 @@ impl PlayOrder {
         if self.remaining.is_empty() {
             return None;
         }
-        let slot = rand::random_range(0..self.remaining.len());
+        let slot = fastrand::usize(..self.remaining.len());
         let next = self.remaining.swap_remove(slot);
         self.history.push(next);
         self.cursor = self.history.len().saturating_sub(1);
@@ -97,13 +94,11 @@ impl PlayOrder {
             return None;
         }
         if !self.shuffle {
-            return if let Some(previous) = current.checked_sub(1) {
-                Some(previous)
-            } else if self.repeat == RepeatMode::Queue {
-                len.checked_sub(1)
-            } else {
-                None
-            };
+            return current.checked_sub(1).or_else(|| {
+                (self.repeat == RepeatMode::Queue)
+                    .then(|| len.checked_sub(1))
+                    .flatten()
+            });
         }
         self.include_appended(len, current);
         let previous_cursor = self.cursor.checked_sub(1)?;
