@@ -170,11 +170,69 @@ pub enum StreamQuality {
     High,
 }
 
-fn canonical_key(numeric_id: Option<u64>, urn: Option<&str>) -> String {
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct RawId {
+    numeric: Option<u64>,
+    text: Option<String>,
+}
+
+fn deserialize_raw_id<'de, D: Deserializer<'de>>(deserializer: D) -> Result<RawId, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(match value {
+        Some(serde_json::Value::Number(num)) => RawId {
+            numeric: num.as_u64(),
+            text: None,
+        },
+        Some(serde_json::Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                RawId::default()
+            } else if let Ok(num) = trimmed.parse::<u64>() {
+                RawId {
+                    numeric: Some(num),
+                    text: None,
+                }
+            } else {
+                RawId {
+                    numeric: None,
+                    text: Some(trimmed.to_owned()),
+                }
+            }
+        }
+        _ => RawId::default(),
+    })
+}
+
+fn deserialize_optional_u64_id<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<u64>, D::Error> {
+    Ok(deserialize_raw_id(deserializer)?.numeric)
+}
+
+fn deserialize_tracks<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Track>, D::Error> {
+    let values = Option::<Vec<serde_json::Value>>::deserialize(deserializer)?.unwrap_or_default();
+    Ok(values
+        .into_iter()
+        .filter_map(|value| serde_json::from_value(value).ok())
+        .collect())
+}
+
+fn canonical_key(raw_id: &RawId, urn: Option<&str>) -> String {
+    if let Some(num) = raw_id.numeric {
+        return num.to_string();
+    }
     urn.map(str::trim)
         .filter(|value| !value.is_empty())
         .map(ToOwned::to_owned)
-        .or_else(|| numeric_id.map(|value| value.to_string()))
+        .or_else(|| raw_id.text.clone())
         .unwrap_or_default()
 }
 
@@ -182,22 +240,26 @@ fn canonical_key(numeric_id: Option<u64>, urn: Option<&str>) -> String {
 pub struct User {
     #[serde(skip)]
     pub id: UserId,
-    #[serde(default, rename = "id")]
-    numeric_id: Option<u64>,
+    #[serde(default, rename = "id", deserialize_with = "deserialize_raw_id")]
+    raw_id: RawId,
     #[serde(default)]
     urn: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub username: String,
+    #[serde(default)]
     pub avatar_url: Option<String>,
+    #[serde(default)]
     pub followers_count: Option<u64>,
+    #[serde(default)]
     pub followings_count: Option<u64>,
+    #[serde(default)]
     pub track_count: Option<u64>,
 }
 
 impl User {
     pub(crate) fn normalize(&mut self) {
         if self.id.as_str().is_empty() {
-            self.id = UserId::from(canonical_key(self.numeric_id, self.urn.as_deref()));
+            self.id = UserId::from(canonical_key(&self.raw_id, self.urn.as_deref()));
         }
     }
 }
@@ -287,26 +349,37 @@ fn deserialize_transcodings<'de, D: Deserializer<'de>>(
         .collect())
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 pub struct Track {
     #[serde(skip)]
     pub id: TrackId,
-    #[serde(default, rename = "id")]
+    #[serde(default, rename = "id", deserialize_with = "deserialize_raw_id")]
+    raw_id: RawId,
+    #[serde(skip)]
     pub numeric_id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub urn: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user: User,
+    #[serde(default)]
     pub duration: Option<u64>,
+    #[serde(default)]
     pub playback_count: Option<u64>,
+    #[serde(default)]
     pub likes_count: Option<u64>,
+    #[serde(default)]
     pub comment_count: Option<u64>,
+    #[serde(default)]
     pub reposts_count: Option<u64>,
+    #[serde(default)]
     pub description: Option<String>,
+    #[serde(default)]
     pub genre: Option<String>,
+    #[serde(default)]
     pub waveform_url: Option<String>,
+    #[serde(default)]
     pub artwork_url: Option<String>,
     #[serde(default, rename = "track_authorization")]
     pub authorization: Option<String>,
@@ -321,9 +394,12 @@ pub struct Track {
 impl Track {
     pub(crate) fn normalize(&mut self) {
         self.user.normalize();
+        if self.numeric_id.is_none() {
+            self.numeric_id = self.raw_id.numeric;
+        }
         if self.id.as_str().is_empty() {
             let urn = (!self.urn.is_empty()).then_some(self.urn.as_str());
-            self.id = TrackId::from(canonical_key(self.numeric_id, urn));
+            self.id = TrackId::from(canonical_key(&self.raw_id, urn));
         }
     }
 
@@ -362,14 +438,17 @@ impl Track {
 pub struct Playlist {
     #[serde(skip)]
     pub id: PlaylistId,
-    #[serde(default, rename = "id")]
-    numeric_id: Option<u64>,
+    #[serde(default, rename = "id", deserialize_with = "deserialize_raw_id")]
+    raw_id: RawId,
     #[serde(default)]
     urn: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub title: String,
+    #[serde(default)]
     pub artwork_url: Option<String>,
+    #[serde(default)]
     pub calculated_artwork_url: Option<String>,
+    #[serde(default)]
     pub user: Option<User>,
     #[serde(default)]
     is_album: Option<bool>,
@@ -377,16 +456,14 @@ pub struct Playlist {
     pub(crate) raw_kind: Option<String>,
     #[serde(skip)]
     pub kind: PlaylistKind,
-    pub track_count: Option<u64>,
     #[serde(default)]
+    pub track_count: Option<u64>,
+    #[serde(default, deserialize_with = "deserialize_tracks")]
     pub tracks: Vec<Track>,
 }
 
 impl Playlist {
     pub(crate) fn normalize(&mut self) {
-        if self.id.as_str().is_empty() {
-            self.id = PlaylistId::from(canonical_key(self.numeric_id, self.urn.as_deref()));
-        }
         self.kind = if self.raw_kind.as_deref() == Some("system-playlist") {
             PlaylistKind::SystemPlaylist
         } else if self.is_album.unwrap_or(false) {
@@ -394,6 +471,20 @@ impl Playlist {
         } else {
             PlaylistKind::Playlist
         };
+        if self.id.as_str().is_empty() {
+            let key = if matches!(self.kind, PlaylistKind::SystemPlaylist) {
+                self.urn
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(ToOwned::to_owned)
+                    .or_else(|| self.raw_id.text.clone())
+                    .unwrap_or_else(|| canonical_key(&self.raw_id, self.urn.as_deref()))
+            } else {
+                canonical_key(&self.raw_id, self.urn.as_deref())
+            };
+            self.id = PlaylistId::from(key);
+        }
         if let Some(user) = &mut self.user {
             user.normalize();
         }
@@ -410,11 +501,13 @@ impl Playlist {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Comment {
+    #[serde(default, deserialize_with = "deserialize_optional_u64_id")]
     pub id: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub body: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub user: User,
+    #[serde(default)]
     pub timestamp: Option<u64>,
 }
 
@@ -472,5 +565,28 @@ mod tests {
             Some(99)
         );
         assert_eq!(playlist.tracks.get(1).and_then(Track::missing_id), None);
+
+        let mut system_playlist: Playlist = serde_json::from_str(
+            r#"{"id":"soundcloud:system-playlists:personalized-tracks::1","urn":"soundcloud:system-playlists:personalized-tracks::1","kind":"system-playlist","title":null,"tracks":null}"#,
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        system_playlist.normalize();
+        assert_eq!(system_playlist.kind, PlaylistKind::SystemPlaylist);
+        assert_eq!(
+            system_playlist.id.as_str(),
+            "soundcloud:system-playlists:personalized-tracks::1"
+        );
+        assert!(system_playlist.tracks.is_empty());
+
+        let mut string_id_playlist: Playlist = serde_json::from_str(
+            r#"{"id":"23","title":"String ID","user":{"id":"77","username":null}}"#,
+        )
+        .unwrap_or_else(|_| std::process::abort());
+        string_id_playlist.normalize();
+        assert_eq!(string_id_playlist.id.as_str(), "23");
+        assert_eq!(
+            string_id_playlist.user.as_ref().map(|u| u.id.as_str()),
+            Some("77")
+        );
     }
 }

@@ -158,9 +158,16 @@ pub fn validate_media_url(raw: &str) -> Result<Url, ApiError> {
 }
 
 fn validate_waveform_url(raw: &str) -> Result<Url, ApiError> {
-    let url = Url::parse(raw).map_err(|_| ApiError::ProtocolViolation("invalid waveform URL"))?;
+    let mut url =
+        Url::parse(raw).map_err(|_| ApiError::ProtocolViolation("invalid waveform URL"))?;
     if !is_safe_https_domain_url(&url) || url.host_str() != Some(WAVEFORM_HOST) {
         return Err(ApiError::ProtocolViolation("untrusted waveform host"));
+    }
+    let path = url.path().to_owned();
+    if let Some((base, ext)) = path.rsplit_once('.')
+        && ext.eq_ignore_ascii_case("png")
+    {
+        url.set_path(&format!("{base}.json"));
     }
     Ok(url)
 }
@@ -262,16 +269,21 @@ impl<T> Page<T> {
     }
 }
 
-#[derive(Deserialize)]
-struct FeedItem {
-    track: Option<Track>,
-    playlist: Option<Playlist>,
+fn take_field<T: DeserializeOwned>(item: &mut serde_json::Value, key: &str) -> Option<T> {
+    item.get_mut(key)
+        .map(serde_json::Value::take)
+        .and_then(|value| serde_json::from_value(value).ok())
 }
 
-#[derive(Deserialize)]
-struct LibraryItem {
-    playlist: Option<Playlist>,
-    system_playlist: Option<Playlist>,
+fn extract_tracks(items: Vec<serde_json::Value>) -> Vec<Track> {
+    items
+        .into_iter()
+        .filter_map(|mut item| {
+            let mut track: Track = take_field(&mut item, "track")?;
+            track.normalize();
+            Some(track)
+        })
+        .collect()
 }
 
 #[derive(Deserialize)]
@@ -546,19 +558,10 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn feed(&self, token: &OAuthToken) -> Result<Vec<Track>, ApiError> {
-        let page: Page<FeedItem> = self
-            .get_json(api_url(&["stream"], &[("limit", "40")])?, Some(token))
+        let page: Page<serde_json::Value> = self
+            .get_json(api_url(&["stream"], &[("limit", "50")])?, Some(token))
             .await?;
-        Ok(page
-            .into_parts()
-            .0
-            .into_iter()
-            .filter_map(|item| {
-                let mut track = item.track?;
-                track.normalize();
-                Some(track)
-            })
-            .collect())
+        Ok(extract_tracks(page.into_parts().0))
     }
 
     /// Searches `SoundCloud` tracks.
@@ -608,10 +611,7 @@ impl SoundCloudClient {
         token: &OAuthToken,
         query: &str,
     ) -> Result<Vec<Playlist>, ApiError> {
-        let url = api_url(
-            &["search", "playlists_without_albums"],
-            &[("q", query), ("limit", "30")],
-        )?;
+        let url = api_url(&["search", "playlists"], &[("q", query), ("limit", "50")])?;
         let mut playlists = self
             .get_json::<Page<Playlist>>(url, Some(token))
             .await?
@@ -630,14 +630,14 @@ impl SoundCloudClient {
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn playlists(&self, token: &OAuthToken) -> Result<Vec<Playlist>, ApiError> {
         let url = api_url(&["me", "library", "all"], &[("limit", "200")])?;
-        let items: Vec<LibraryItem> = self.all_pages(token, url).await?;
+        let items: Vec<serde_json::Value> = self.all_pages(token, url).await?;
         Ok(items
             .into_iter()
-            .filter_map(|item| {
-                let mut playlist = if let Some(p) = item.playlist {
+            .filter_map(|mut item| {
+                let mut playlist: Playlist = if let Some(p) = take_field(&mut item, "playlist") {
                     p
                 } else {
-                    let mut sys = item.system_playlist?;
+                    let mut sys: Playlist = take_field(&mut item, "system_playlist")?;
                     sys.raw_kind = Some("system-playlist".into());
                     sys
                 };
@@ -679,7 +679,11 @@ impl SoundCloudClient {
         token: &OAuthToken,
         id: &PlaylistId,
     ) -> Result<Playlist, ApiError> {
-        let url = api_url(&["playlists", id.as_str()], &[("representation", "full")])?;
+        let url = if id.as_str().starts_with("soundcloud:system-playlists:") {
+            api_url(&["system-playlists", id.as_str()], &[])?
+        } else {
+            api_url(&["playlists", id.as_str()], &[("representation", "full")])?
+        };
         let mut playlist: Playlist = self.get_json(url, Some(token)).await?;
         playlist.normalize();
         let missing_ids: Vec<u64> = playlist
@@ -756,23 +760,24 @@ impl SoundCloudClient {
         id: &UserId,
         reposts_only: bool,
     ) -> Result<(Vec<Track>, Vec<Playlist>), ApiError> {
-        let url = if reposts_only {
-            api_url(
-                &["stream", "users", id.as_str(), "reposts"],
-                &[("limit", "200")],
-            )?
-        } else {
-            api_url(&["stream", "users", id.as_str()], &[("limit", "200")])?
-        };
-        let items: Vec<FeedItem> = self.all_pages(token, url).await?;
+        let url = api_url(&["stream", "users", id.as_str()], &[("limit", "200")])?;
+        let items: Vec<serde_json::Value> = self.all_pages(token, url).await?;
         let mut tracks = Vec::new();
         let mut playlists = Vec::new();
-        for item in items {
-            if let Some(mut track) = item.track {
+        for mut item in items {
+            if reposts_only
+                && !item
+                    .get("type")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|kind| kind.ends_with("-repost"))
+            {
+                continue;
+            }
+            if let Some(mut track) = take_field::<Track>(&mut item, "track") {
                 track.normalize();
                 tracks.push(track);
             }
-            if let Some(mut playlist) = item.playlist {
+            if let Some(mut playlist) = take_field::<Playlist>(&mut item, "playlist") {
                 playlist.normalize();
                 playlist.tracks.retain(|t| !t.is_stub());
                 playlists.push(playlist);
@@ -787,15 +792,8 @@ impl SoundCloudClient {
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn history(&self, token: &OAuthToken) -> Result<Vec<Track>, ApiError> {
         let url = api_url(&["me", "play-history", "tracks"], &[("limit", "200")])?;
-        let items: Vec<FeedItem> = self.all_pages(token, url).await?;
-        Ok(items
-            .into_iter()
-            .filter_map(|item| {
-                let mut track = item.track?;
-                track.normalize();
-                Some(track)
-            })
-            .collect())
+        let items: Vec<serde_json::Value> = self.all_pages(token, url).await?;
+        Ok(extract_tracks(items))
     }
 
     /// Fetches the accounts followed by a user.
@@ -824,19 +822,8 @@ impl SoundCloudClient {
             &[("limit", "200"), ("linked_partitioning", "1")],
         );
         Box::pin(
-            self.paginate::<FeedItem>(token, first_url, limit)
-                .map(|res| {
-                    res.map(|items| {
-                        items
-                            .into_iter()
-                            .filter_map(|item| {
-                                let mut track = item.track?;
-                                track.normalize();
-                                Some(track)
-                            })
-                            .collect()
-                    })
-                }),
+            self.paginate::<serde_json::Value>(token, first_url, limit)
+                .map(|res| res.map(extract_tracks)),
         )
     }
 
@@ -985,6 +972,13 @@ mod tests {
         assert!(validate_media_url("https://user:pass@cf-hls-media.sndcdn.com/seg.m4s").is_err());
         assert!(validate_media_url("https://cf-hls-media.sndcdn.com:8443/seg.m4s").is_err());
 
+        assert_eq!(
+            validate_waveform_url("https://wave.sndcdn.com/abc.png")
+                .ok()
+                .map(String::from)
+                .as_deref(),
+            Some("https://wave.sndcdn.com/abc.json")
+        );
         assert!(validate_waveform_url("https://wave.sndcdn.com/abc.json").is_ok());
         assert!(validate_waveform_url("https://evil.example/abc.json").is_err());
 
@@ -994,49 +988,36 @@ mod tests {
 
     #[test]
     fn transcodings_prefer_progressive_then_aac_hls() {
-        let track = Track {
-            id: TrackId::from("1"),
-            numeric_id: Some(1),
-            urn: String::new(),
-            title: "Test".into(),
-            user: User::default(),
-            duration: None,
-            artwork_url: None,
-            description: None,
-            genre: None,
-            playback_count: None,
-            likes_count: None,
-            reposts_count: None,
-            comment_count: None,
-            waveform_url: None,
-            authorization: None,
-            transcodings: vec![
-                Transcoding {
-                    url: "https://api-v2.soundcloud.com/opus".into(),
-                    protocol: StreamProtocol::Hls,
-                    mime_type: "audio/ogg; codecs=\"opus\"".into(),
-                    quality: StreamQuality::Standard,
-                },
-                Transcoding {
-                    url: "https://api-v2.soundcloud.com/hls-mp3".into(),
-                    protocol: StreamProtocol::Hls,
-                    mime_type: "audio/mpeg".into(),
-                    quality: StreamQuality::Standard,
-                },
-                Transcoding {
-                    url: "https://api-v2.soundcloud.com/hls-aac".into(),
-                    protocol: StreamProtocol::Hls,
-                    mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
-                    quality: StreamQuality::High,
-                },
-                Transcoding {
-                    url: "https://api-v2.soundcloud.com/prog".into(),
-                    protocol: StreamProtocol::Progressive,
-                    mime_type: "audio/mpeg".into(),
-                    quality: StreamQuality::Standard,
-                },
-            ],
-        };
+        let mut track = Track::default();
+        track.id = TrackId::from("1");
+        track.numeric_id = Some(1);
+        track.title = "Test".into();
+        track.transcodings = vec![
+            Transcoding {
+                url: "https://api-v2.soundcloud.com/opus".into(),
+                protocol: StreamProtocol::Hls,
+                mime_type: "audio/ogg; codecs=\"opus\"".into(),
+                quality: StreamQuality::Standard,
+            },
+            Transcoding {
+                url: "https://api-v2.soundcloud.com/hls-mp3".into(),
+                protocol: StreamProtocol::Hls,
+                mime_type: "audio/mpeg".into(),
+                quality: StreamQuality::Standard,
+            },
+            Transcoding {
+                url: "https://api-v2.soundcloud.com/hls-aac".into(),
+                protocol: StreamProtocol::Hls,
+                mime_type: "audio/mp4; codecs=\"mp4a.40.2\"".into(),
+                quality: StreamQuality::High,
+            },
+            Transcoding {
+                url: "https://api-v2.soundcloud.com/prog".into(),
+                protocol: StreamProtocol::Progressive,
+                mime_type: "audio/mpeg".into(),
+                quality: StreamQuality::Standard,
+            },
+        ];
         let ordered: Vec<&str> = stream_candidates(&track)
             .ok()
             .unwrap_or_default()
