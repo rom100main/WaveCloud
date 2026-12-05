@@ -937,24 +937,60 @@ impl SoundCloudClient {
 
     async fn fetch_comments_pages(
         &self,
-        token: &OAuthToken,
-        track_id: &TrackId,
-        client_id: Option<&str>,
+        token: Option<&OAuthToken>,
+        track_id: &str,
+        client_id: &str,
     ) -> Result<Vec<Comment>, ApiError> {
-        let mut query = vec![("filter_replies", "0"), ("threaded", "1"), ("limit", "200")];
-        if let Some(client_id) = client_id {
-            query.push(("client_id", client_id));
-        }
-        let url = api_url(&["tracks", track_id.as_str(), "comments"], &query)?;
-        let mut comments: Vec<Comment> = self.all_pages(token, url).await?;
-        for comment in &mut comments {
-            comment.normalize();
+        let first_url = api_url(
+            &["tracks", track_id, "comments"],
+            &[
+                ("filter_replies", "0"),
+                ("threaded", "1"),
+                ("limit", "200"),
+                ("client_id", client_id),
+            ],
+        )?;
+        let limit = PageLimit {
+            max_pages: 10,
+            max_items: 1_000,
+        };
+        let mut comments = Vec::new();
+        let mut next = Some(first_url);
+        let mut visited = HashSet::new();
+        let mut pages = 0_usize;
+        while let Some(url) = next {
+            if pages >= limit.max_pages || comments.len() >= limit.max_items {
+                break;
+            }
+            if !visited.insert(url.as_str().to_owned()) {
+                break;
+            }
+            let page: Page<serde_json::Value> = match self.get_json(url, token).await {
+                Ok(page) => page,
+                Err(_) if !comments.is_empty() => break,
+                Err(error) => return Err(error),
+            };
+            pages = pages.saturating_add(1);
+            let (raw_items, next_href) = page.into_parts();
+            for value in raw_items {
+                if comments.len() >= limit.max_items {
+                    break;
+                }
+                if let Ok(mut comment) = serde_json::from_value::<Comment>(value) {
+                    comment.normalize();
+                    comments.push(comment);
+                }
+            }
+            next = next_href
+                .filter(|value| !value.is_empty())
+                .and_then(|href| resolve_next_page_url(&href, Some(client_id), &visited).ok())
+                .flatten();
         }
         Ok(comments)
     }
 
     /// Fetches comments for a track, dynamically discovering `SoundCloud`'s
-    /// public web `client_id` once per session when the endpoint requires it.
+    /// public web `client_id` once per session.
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
@@ -963,27 +999,35 @@ impl SoundCloudClient {
         token: &OAuthToken,
         track_id: &TrackId,
     ) -> Result<Vec<Comment>, ApiError> {
-        if let Some(cached) = self.current_client_id() {
-            match self
-                .fetch_comments_pages(token, track_id, Some(&cached))
-                .await
-            {
-                Ok(comments) => return Ok(comments),
-                Err(ApiError::Unauthorized | ApiError::Forbidden) => {
-                    self.set_client_id(None);
-                }
-                Err(error) => return Err(error),
-            }
-        } else {
-            match self.fetch_comments_pages(token, track_id, None).await {
-                Ok(comments) => return Ok(comments),
-                Err(ApiError::Unauthorized | ApiError::Forbidden) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        let client_id = self.discover_client_id().await?;
-        self.fetch_comments_pages(token, track_id, Some(&client_id))
+        let numeric_id = track_id
+            .as_str()
+            .strip_prefix("soundcloud:tracks:")
+            .unwrap_or_else(|| track_id.as_str());
+        let client_id = match self.current_client_id() {
+            Some(cached) => cached,
+            None => self.discover_client_id().await?,
+        };
+        match self
+            .fetch_comments_pages(Some(token), numeric_id, &client_id)
             .await
+        {
+            Ok(comments) => Ok(comments),
+            Err(ApiError::Unauthorized | ApiError::Forbidden) => {
+                self.set_client_id(None);
+                let fresh_id = self.discover_client_id().await?;
+                match self
+                    .fetch_comments_pages(Some(token), numeric_id, &fresh_id)
+                    .await
+                {
+                    Ok(comments) => Ok(comments),
+                    Err(ApiError::Unauthorized | ApiError::Forbidden) => {
+                        self.fetch_comments_pages(None, numeric_id, &fresh_id).await
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     /// Resolves a transcoding endpoint into a playable [`AudioStream`] URL.
