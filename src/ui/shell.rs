@@ -171,8 +171,8 @@ impl SoundCumulus {
                 )
                 .child(
                     icon_button("sign-out", IconName::LogOut, "Sign out").on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.sign_out(window, cx);
+                        |this, _, _, cx| {
+                            this.sign_out(cx);
                         },
                     )),
                 );

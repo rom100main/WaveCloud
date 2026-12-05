@@ -11,8 +11,10 @@ mod shell;
 
 pub use keyboard::init_shortcuts;
 
+use std::sync::Arc;
+
 use crate::audio::{PlayOrder, Player};
-use crate::auth::LoginView;
+use crate::auth::{FileTokenStore, InMemoryTokenStore, LoginView, TokenStore};
 use crate::comment_timeline::CommentTimeline;
 use crate::soundcloud::{
     Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, PlaylistKind, SoundCloudClient,
@@ -448,6 +450,7 @@ pub struct SoundCumulus {
     _content_subscription: Subscription,
     _focus_lost_subscription: Subscription,
     client: SoundCloudClient,
+    token_store: Arc<dyn TokenStore>,
     browse_task: Option<Task<()>>,
     details_task: Option<Task<()>>,
     collection_task: Option<Task<()>>,
@@ -587,13 +590,20 @@ impl SoundCumulus {
                     message.clone(),
                 ))
             });
-            SoundCloudClient::new(std::sync::Arc::new(fallback))
+            SoundCloudClient::new(Arc::new(fallback))
         });
-        Self::new_with_client(client, window, cx)
+        let token_store: Arc<dyn TokenStore> = if let Some(store) = FileTokenStore::default_store()
+        {
+            Arc::new(store)
+        } else {
+            Arc::new(InMemoryTokenStore::new())
+        };
+        Self::new_with_services(client, token_store, window, cx)
     }
 
-    pub fn new_with_client(
+    pub fn new_with_services(
         client: SoundCloudClient,
+        token_store: Arc<dyn TokenStore>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -645,6 +655,7 @@ impl SoundCumulus {
             _content_subscription: content_subscription,
             _focus_lost_subscription: focus_lost_subscription,
             client,
+            token_store,
             browse_task: None,
             details_task: None,
             collection_task: None,

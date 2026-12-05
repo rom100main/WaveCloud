@@ -80,7 +80,9 @@ fn main() {
                 let view = cx.new(|cx| ui::SoundCumulus::new(window, cx));
                 view.update(cx, |view, cx| {
                     ui::SoundCumulus::start_clock(window, cx);
-                    view.start_login(window, cx);
+                    if !view.restore_saved_session(cx) {
+                        view.start_login(window, cx);
+                    }
                 });
                 view
             }) {
