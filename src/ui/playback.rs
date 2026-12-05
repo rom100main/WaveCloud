@@ -193,9 +193,17 @@ impl SoundCumulus {
             Ok(prepared) => match self.player.play_prepared(prepared) {
                 Ok(()) => {
                     if let Some(timestamp) = self.session.pending_seek.take() {
-                        let seconds = ms_to_seconds(timestamp);
-                        self.player.seek(seconds);
-                        self.session.position = seconds;
+                        let target = std::time::Duration::from_millis(timestamp);
+                        match self.player.seek(target) {
+                            Ok(outcome) => {
+                                if let Some(actual) = outcome.position() {
+                                    self.session.position = actual.as_secs_f64();
+                                    self.comment_timeline
+                                        .reset(seconds_to_ms(self.session.position));
+                                }
+                            }
+                            Err(error) => self.session.status = Some(error.to_string()),
+                        }
                     }
                     if play_when_ready {
                         self.session.playback = PlaybackState::Playing;
@@ -307,11 +315,23 @@ impl SoundCumulus {
             let position_ms = seconds_to_ms(position);
             if self.session.playback.is_loading() {
                 self.session.pending_seek = Some(position_ms);
+                self.session.position = position;
+                self.comment_timeline.reset(position_ms);
             } else {
-                self.player.seek(position);
+                let target = std::time::Duration::from_millis(position_ms);
+                match self.player.seek(target) {
+                    Ok(outcome) => {
+                        if let Some(actual) = outcome.position() {
+                            self.session.position = actual.as_secs_f64();
+                            self.comment_timeline
+                                .reset(seconds_to_ms(self.session.position));
+                        }
+                    }
+                    Err(error) => {
+                        self.session.status = Some(error.to_string());
+                    }
+                }
             }
-            self.session.position = position;
-            self.comment_timeline.reset(position_ms);
             cx.notify();
         }
     }
@@ -404,7 +424,7 @@ impl SoundCumulus {
     }
 
     fn tick_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(error) = self.player.failure_error() {
+        if let Some(error) = self.player.take_error() {
             self.session.playback = PlaybackState::Paused;
             self.session.status = Some(error.to_string());
             cx.notify();
