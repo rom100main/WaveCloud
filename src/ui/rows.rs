@@ -1,12 +1,15 @@
-use super::SoundCumulus;
-use super::components::{
-    artwork_button, count, keyboard_left_button, media_row, muted_left_button, playback_artwork,
-    time,
+//! Media list row builders for tracks, playlists, and artists.
+use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
+use gpui_kit::prelude::FluentBuilder;
+use gpui_kit::{
+    AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, div, px,
+};
+
+use super::WorkspaceView;
+use super::buttons::{
+    artwork_button, count, keyboard_left_button, muted_left_button, playback_artwork, time,
 };
 use crate::soundcloud::{Playlist, Track, User};
-use gpui_kit::component::v_flex;
-use gpui_kit::prelude::FluentBuilder;
-use gpui_kit::{AnyElement, Context, ParentElement, SharedString, Styled, px};
 
 fn playlist_artwork_url(playlist: &Playlist) -> Option<&str> {
     playlist
@@ -27,7 +30,29 @@ fn playlist_artwork_url(playlist: &Playlist) -> Option<&str> {
         })
 }
 
-impl SoundCumulus {
+pub(super) fn media_row(
+    leading: impl IntoElement,
+    middle: impl IntoElement,
+    trailing: String,
+    cx: &App,
+) -> AnyElement {
+    h_flex()
+        .gap_3()
+        .py_2()
+        .border_b_1()
+        .border_color(cx.theme().border)
+        .child(leading)
+        .child(div().flex_1().min_w_0().child(middle))
+        .child(
+            div()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child(trailing),
+        )
+        .into_any_element()
+}
+
+impl WorkspaceView {
     pub(super) fn playlist_row(
         &self,
         playlist: &Playlist,
@@ -37,9 +62,7 @@ impl SoundCumulus {
         let playlist_id = playlist.id.clone();
         let title_playlist = playlist.clone();
         let creator = playlist.user.clone();
-        let active = self.session.pending_collection.as_ref() == Some(&playlist_id)
-            || (self.session.queue_collection.as_ref() == Some(&playlist_id)
-                && self.session.playback.is_active());
+        let active = self.playback.read(cx).is_collection_active(&playlist_id);
         let artwork = playback_artwork(
             SharedString::from(format!("collection-image-{playlist_id}")),
             playlist_artwork_url(playlist),
@@ -49,7 +72,9 @@ impl SoundCumulus {
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.toggle_playlist(&playlist_id, cx);
+            let id = playlist_id.clone();
+            this.playback
+                .update(cx, |playback, cx| playback.toggle_playlist(&id, cx));
         }));
         let middle = v_flex()
             .child(
@@ -129,6 +154,7 @@ impl SoundCumulus {
             count(track.comment_count),
             time(track.duration)
         );
+        let active = self.playback.read(cx).is_track_active(&track.id);
         let artwork = playback_artwork(
             SharedString::from(format!("track-image-{}", track.id)),
             track
@@ -137,11 +163,11 @@ impl SoundCumulus {
                 .or(track.user.avatar_url.as_deref()),
             &track.title,
             px(48.),
-            self.track_is_active(track),
+            active,
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.play_from_list(image_track.clone(), cx);
+            this.play_track_from_browse(image_track.clone(), cx);
         }));
         let middle = v_flex()
             .child(

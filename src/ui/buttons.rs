@@ -1,3 +1,4 @@
+//! Shared button, avatar, artwork, and formatting helpers for UI views.
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
 use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, h_flex};
@@ -165,26 +166,4 @@ pub(super) fn playback_artwork(
                         ),
                 ),
         )
-}
-
-pub(super) fn media_row(
-    leading: impl IntoElement,
-    middle: impl IntoElement,
-    trailing: String,
-    cx: &App,
-) -> AnyElement {
-    h_flex()
-        .gap_3()
-        .py_2()
-        .border_b_1()
-        .border_color(cx.theme().border)
-        .child(leading)
-        .child(div().flex_1().min_w_0().child(middle))
-        .child(
-            div()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(trailing),
-        )
-        .into_any_element()
 }

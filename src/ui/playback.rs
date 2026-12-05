@@ -1,10 +1,20 @@
-use super::catalog::fetch_track_details;
-use super::{Generation, LibraryTab, Page, PlaybackState, SoundCumulus};
-use crate::audio::{self, PlayerError, PreparedStream};
-use crate::soundcloud::{OAuthToken, PlaylistId, Track};
-use conv::{ConvUtil as _, FloatError, UnwrapOrInf as _};
-use gpui_kit::{Context, Window};
+//! Non-visual `PlaybackController` GPUI entity owning audio playback, queue
+//! state, play ordering, and the on-demand 10 Hz playback clock.
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
+use conv::{ConvUtil as _, FloatError, UnwrapOrInf as _};
+use gpui_kit::{Context, EventEmitter, Task};
+
+use super::Generation;
+use super::catalog::fetch_track_details;
+use super::waveform::{CachedWaveform, CommentTimeline};
+use crate::audio::{self, PlayOrder, Player, PlayerError, PreparedStream, RepeatMode};
+use crate::soundcloud::{
+    Comment, OAuthToken, PlaylistId, QueueEntry, QueueEntryId, SoundCloudClient, Track, TrackId,
+};
+
+#[must_use]
 pub(super) fn seconds_to_ms(seconds: f64) -> u64 {
     match (seconds.max(0.) * 1000.).approx_as::<u64>() {
         Ok(ms) => ms,
@@ -13,10 +23,12 @@ pub(super) fn seconds_to_ms(seconds: f64) -> u64 {
     }
 }
 
+#[must_use]
 pub(super) fn ms_to_seconds(ms: u64) -> f64 {
     ms.approx_as::<f64>().unwrap_or_inf() / 1000.
 }
 
+#[must_use]
 pub(super) fn clamped_ratio_f32(numerator: f64, denominator: f64) -> f32 {
     (numerator / denominator)
         .clamp(0., 1.)
@@ -24,87 +36,454 @@ pub(super) fn clamped_ratio_f32(numerator: f64, denominator: f64) -> f32 {
         .unwrap_or_inf()
 }
 
-impl SoundCumulus {
-    pub(super) fn cancel_pending_collection(&mut self) {
-        self.collection_generation.bump();
+/// Playback lifecycle state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PlaybackState {
+    #[default]
+    Idle,
+    Loading {
+        play_when_ready: bool,
+    },
+    Playing,
+    Paused,
+}
+
+impl PlaybackState {
+    #[must_use]
+    pub const fn is_playing(self) -> bool {
+        matches!(self, Self::Playing)
+    }
+
+    #[must_use]
+    pub const fn is_loading(self) -> bool {
+        matches!(self, Self::Loading { .. })
+    }
+
+    #[must_use]
+    pub const fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Playing
+                | Self::Loading {
+                    play_when_ready: true
+                }
+        )
+    }
+}
+
+/// Events emitted by [`PlaybackController`] after state transitions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PlaybackEvent {
+    TrackChanged,
+    StateChanged,
+    QueueChanged,
+    PositionTick,
+    Error(PlayerError),
+}
+
+/// GPUI entity owning the audio [`Player`], playback queue, shuffle/repeat
+/// order, comment timeline, and on-demand 10 Hz clock.
+pub struct PlaybackController {
+    client: SoundCloudClient,
+    token: Option<OAuthToken>,
+    player: Player,
+    state: PlaybackState,
+    selected: Option<Track>,
+    queue: Vec<QueueEntry>,
+    next_queue_entry_id: u64,
+    queue_index: usize,
+    queue_collection: Option<PlaylistId>,
+    pending_collection: Option<PlaylistId>,
+    queue_favorites_generation: Option<Generation>,
+    play_order: PlayOrder,
+    position: Duration,
+    pending_seek: Option<Duration>,
+    waveform: CachedWaveform,
+    comments: Arc<[Comment]>,
+    comment_timeline: CommentTimeline,
+    timeline_epoch: Instant,
+    session_history: Vec<Track>,
+    volume: f32,
+    play_generation: Generation,
+    collection_generation: Generation,
+    auth_generation: Generation,
+    clock_task: Option<Task<()>>,
+    load_task: Option<Task<()>>,
+    details_task: Option<Task<()>>,
+    history_task: Option<Task<()>>,
+    collection_task: Option<Task<()>>,
+}
+
+impl EventEmitter<PlaybackEvent> for PlaybackController {}
+
+impl PlaybackController {
+    #[must_use]
+    pub fn new(client: SoundCloudClient) -> Self {
+        Self::with_player(client, Player::new())
+    }
+
+    #[must_use]
+    pub fn with_player(client: SoundCloudClient, player: Player) -> Self {
+        Self {
+            client,
+            token: None,
+            player,
+            state: PlaybackState::Idle,
+            selected: None,
+            queue: Vec::new(),
+            next_queue_entry_id: 1,
+            queue_index: 0,
+            queue_collection: None,
+            pending_collection: None,
+            queue_favorites_generation: None,
+            play_order: PlayOrder::default(),
+            position: Duration::ZERO,
+            pending_seek: None,
+            waveform: CachedWaveform::default(),
+            comments: Arc::from([]),
+            comment_timeline: CommentTimeline::default(),
+            timeline_epoch: Instant::now(),
+            session_history: Vec::new(),
+            volume: 0.8,
+            play_generation: Generation::default(),
+            collection_generation: Generation::default(),
+            auth_generation: Generation::default(),
+            clock_task: None,
+            load_task: None,
+            details_task: None,
+            history_task: None,
+            collection_task: None,
+        }
+    }
+
+    // --- Readers ---
+
+    #[must_use]
+    pub const fn state(&self) -> PlaybackState {
+        self.state
+    }
+
+    #[must_use]
+    pub const fn selected(&self) -> Option<&Track> {
+        self.selected.as_ref()
+    }
+
+    #[must_use]
+    pub fn queue(&self) -> &[QueueEntry] {
+        &self.queue
+    }
+
+    #[must_use]
+    pub const fn queue_index(&self) -> usize {
+        self.queue_index
+    }
+
+    #[must_use]
+    pub const fn queue_favorites_generation(&self) -> Option<Generation> {
+        self.queue_favorites_generation
+    }
+
+    #[must_use]
+    pub const fn position(&self) -> Duration {
+        self.position
+    }
+
+    #[must_use]
+    pub const fn volume(&self) -> f32 {
+        self.volume
+    }
+
+    #[must_use]
+    pub fn is_track_selected(&self, id: &TrackId) -> bool {
+        self.selected.as_ref().is_some_and(|t| &t.id == id)
+    }
+
+    #[must_use]
+    pub fn is_track_active(&self, id: &TrackId) -> bool {
+        self.is_track_selected(id) && self.state.is_active()
+    }
+
+    #[must_use]
+    pub fn is_collection_active(&self, id: &PlaylistId) -> bool {
+        self.pending_collection.as_ref() == Some(id)
+            || (self.queue_collection.as_ref() == Some(id) && self.state.is_active())
+    }
+
+    #[must_use]
+    pub const fn waveform(&self) -> &CachedWaveform {
+        &self.waveform
+    }
+
+    #[must_use]
+    pub fn comments(&self) -> &[Comment] {
+        &self.comments
+    }
+
+    #[must_use]
+    pub const fn active_comment(&self) -> Option<(usize, bool)> {
+        self.comment_timeline.active()
+    }
+
+    #[must_use]
+    pub fn session_history(&self) -> &[Track] {
+        &self.session_history
+    }
+
+    #[must_use]
+    pub const fn is_shuffle(&self) -> bool {
+        self.play_order.is_shuffle()
+    }
+
+    #[must_use]
+    pub const fn repeat_mode(&self) -> RepeatMode {
+        self.play_order.repeat_mode()
+    }
+
+    #[must_use]
+    pub const fn play_generation_id(&self) -> u64 {
+        self.play_generation.0
+    }
+
+    #[must_use]
+    pub const fn is_clock_running(&self) -> bool {
+        self.clock_task.is_some()
+    }
+
+    // --- Auth & lifecycle ---
+
+    pub fn set_auth_token(&mut self, token: Option<OAuthToken>) {
+        self.token = token;
+        self.auth_generation.advance();
+    }
+
+    pub fn reset_for_sign_out(&mut self, cx: &mut Context<Self>) {
+        self.token = None;
+        self.clock_task = None;
+        self.load_task = None;
+        self.details_task = None;
+        self.history_task = None;
         self.collection_task = None;
-        self.session.pending_collection = None;
+        self.player.stop();
+        self.auth_generation.advance();
+        self.play_generation.advance();
+        self.collection_generation.advance();
+        self.state = PlaybackState::Idle;
+        self.selected = None;
+        self.queue.clear();
+        self.queue_index = 0;
+        self.queue_collection = None;
+        self.pending_collection = None;
+        self.queue_favorites_generation = None;
+        self.play_order = PlayOrder::default();
+        self.position = Duration::ZERO;
+        self.pending_seek = None;
+        self.waveform = CachedWaveform::default();
+        self.comments = Arc::from([]);
+        self.comment_timeline = CommentTimeline::default();
+        self.session_history.clear();
+        cx.emit(PlaybackEvent::TrackChanged);
+        cx.emit(PlaybackEvent::QueueChanged);
+        cx.emit(PlaybackEvent::StateChanged);
+        cx.notify();
     }
 
-    pub(super) fn track_is_selected(&self, track: &Track) -> bool {
-        self.session
-            .selected
-            .as_ref()
-            .is_some_and(|selected| selected.id == track.id)
+    // --- Queue helpers ---
+
+    fn make_queue_entries(&mut self, tracks: Vec<Track>) -> Vec<QueueEntry> {
+        tracks
+            .into_iter()
+            .map(|track| {
+                let id = QueueEntryId(self.next_queue_entry_id);
+                self.next_queue_entry_id = self.next_queue_entry_id.wrapping_add(1);
+                QueueEntry { id, track }
+            })
+            .collect()
     }
 
-    pub(super) fn viewed_is_selected(&self) -> bool {
-        self.browse
-            .page
-            .viewed_track()
-            .is_some_and(|viewed| self.track_is_selected(viewed))
-    }
-
-    pub(super) fn track_is_active(&self, track: &Track) -> bool {
-        self.track_is_selected(track) && self.session.playback.is_active()
-    }
-
-    pub(super) fn set_seek_sliders(&self, value: f32, window: &mut Window, cx: &mut Context<Self>) {
-        self.seek_slider
-            .update(cx, |slider, cx| slider.set_value(value, window, cx));
-        if self.viewed_is_selected() {
-            self.detail_seek_slider
-                .update(cx, |slider, cx| slider.set_value(value, window, cx));
-        }
-    }
-
-    pub(super) fn ensure_viewed_track_playing(&mut self, cx: &mut Context<Self>) {
-        if let Some(track) = self.browse.page.viewed_track().cloned()
-            && !self.track_is_selected(&track)
-        {
-            self.play_from_list(track, cx);
-        }
-    }
-
-    pub(super) fn select_queue_track(
+    pub fn append_favorites(
         &mut self,
-        index: usize,
-        track: Track,
-        keep_active: bool,
+        generation: Generation,
+        tracks: &[Track],
         cx: &mut Context<Self>,
     ) {
-        self.cancel_pending_collection();
-        self.session.queue_index = index;
-        self.session
-            .play_order
-            .reset(self.session.queue.len(), index);
-        if keep_active && self.track_is_active(&track) {
+        if self.queue_favorites_generation != Some(generation) || tracks.is_empty() {
             return;
         }
-        if keep_active && self.track_is_selected(&track) {
+        let entries = self.make_queue_entries(tracks.to_vec());
+        self.queue.extend(entries);
+        cx.emit(PlaybackEvent::QueueChanged);
+        cx.notify();
+    }
+
+    pub fn cancel_pending_collection(&mut self, cx: &mut Context<Self>) {
+        if self.pending_collection.is_some() || self.collection_task.is_some() {
+            self.collection_generation.advance();
+            self.collection_task = None;
+            self.pending_collection = None;
+            cx.emit(PlaybackEvent::StateChanged);
+            cx.notify();
+        }
+    }
+
+    // --- Clock lifecycle (runs ONLY while Playing) ---
+
+    fn ensure_clock(&mut self, cx: &Context<Self>) {
+        if !self.state.is_playing() || self.clock_task.is_some() {
+            return;
+        }
+        self.clock_task = Some(cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                let keep_running = this.update(cx, Self::tick_playing).unwrap_or(false);
+                if !keep_running {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn stop_clock(&mut self) {
+        self.clock_task = None;
+    }
+
+    fn tick_playing(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.state.is_playing() {
+            self.stop_clock();
+            return false;
+        }
+        if let Some(error) = self.player.take_error() {
+            self.state = PlaybackState::Paused;
+            self.stop_clock();
+            cx.emit(PlaybackEvent::StateChanged);
+            cx.emit(PlaybackEvent::Error(error));
+            cx.notify();
+            return false;
+        }
+        let pos_secs = self.player.position();
+        self.position = Duration::try_from_secs_f64(pos_secs.max(0.)).unwrap_or(Duration::ZERO);
+        self.comment_timeline
+            .update(seconds_to_ms(pos_secs), self.timeline_epoch.elapsed());
+        let reached_end = self.player.finished()
+            || self
+                .selected
+                .as_ref()
+                .and_then(|track| track.duration)
+                .is_some_and(|duration| {
+                    pos_secs > 1. && pos_secs >= ms_to_seconds(duration) - 0.25
+                });
+        if reached_end {
+            if !self.shift_queue(true, true, cx) {
+                self.state = PlaybackState::Paused;
+                self.stop_clock();
+                cx.emit(PlaybackEvent::StateChanged);
+                cx.notify();
+                return false;
+            }
+            return self.state.is_playing();
+        }
+        cx.emit(PlaybackEvent::PositionTick);
+        cx.notify();
+        true
+    }
+
+    // --- Playback commands ---
+
+    pub fn select_queue_entry(&mut self, index: usize, keep_active: bool, cx: &mut Context<Self>) {
+        let Some(track) = self.queue.get(index).map(|entry| entry.track.clone()) else {
+            return;
+        };
+        self.cancel_pending_collection(cx);
+        self.queue_index = index;
+        self.play_order.reset(self.queue.len(), index);
+        cx.emit(PlaybackEvent::QueueChanged);
+        if keep_active && self.is_track_active(&track.id) {
+            return;
+        }
+        if keep_active && self.is_track_selected(&track.id) {
             self.toggle_playback(cx);
         } else {
             self.play_track(track, cx);
         }
     }
 
-    pub(super) fn toggle_playlist(&mut self, id: &PlaylistId, cx: &mut Context<Self>) {
-        if self.session.pending_collection.as_ref() == Some(id) {
-            self.cancel_pending_collection();
-            cx.notify();
+    pub fn play_from_playlist(
+        &mut self,
+        playlist_id: PlaylistId,
+        tracks: &[Track],
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(index) = tracks.iter().position(|item| item.id == track.id) else {
+            self.play_from_list(tracks, None, track, cx);
+            return;
+        };
+        self.cancel_pending_collection(cx);
+        self.queue = self.make_queue_entries(tracks.to_vec());
+        self.queue_collection = Some(playlist_id);
+        self.queue_favorites_generation = None;
+        self.queue_index = index;
+        self.play_order.reset(self.queue.len(), index);
+        cx.emit(PlaybackEvent::QueueChanged);
+        if self.is_track_active(&track.id) {
             return;
         }
-        if self.session.queue_collection.as_ref() == Some(id) && self.session.selected.is_some() {
+        if self.is_track_selected(&track.id) {
+            self.toggle_playback(cx);
+        } else {
+            self.play_track(track, cx);
+        }
+    }
+
+    pub fn play_from_list(
+        &mut self,
+        browse_tracks: &[Track],
+        favorites_generation: Option<Generation>,
+        track: Track,
+        cx: &mut Context<Self>,
+    ) {
+        self.cancel_pending_collection(cx);
+        if self.is_track_selected(&track.id) {
             self.toggle_playback(cx);
             return;
         }
-        let Some(token) = self.require_token(cx) else {
+        self.queue_collection = None;
+        self.queue_favorites_generation = favorites_generation;
+        if browse_tracks.iter().any(|item| item.id == track.id) {
+            self.queue = self.make_queue_entries(browse_tracks.to_vec());
+        } else if !self.queue.iter().any(|entry| entry.track.id == track.id) {
+            self.queue = self.make_queue_entries(vec![track.clone()]);
+        }
+        self.queue_index = self
+            .queue
+            .iter()
+            .position(|entry| entry.track.id == track.id)
+            .unwrap_or(0);
+        self.play_order.reset(self.queue.len(), self.queue_index);
+        cx.emit(PlaybackEvent::QueueChanged);
+        self.play_track(track, cx);
+    }
+
+    pub fn toggle_playlist(&mut self, id: &PlaylistId, cx: &mut Context<Self>) {
+        if self.pending_collection.as_ref() == Some(id) {
+            self.cancel_pending_collection(cx);
+            return;
+        }
+        if self.queue_collection.as_ref() == Some(id) && self.selected.is_some() {
+            self.toggle_playback(cx);
+            return;
+        }
+        let Some(token) = self.token.clone() else {
+            cx.emit(PlaybackEvent::Error(PlayerError::Api(
+                crate::soundcloud::ApiError::Unauthorized,
+            )));
             return;
         };
         let generation = self.collection_generation.bump();
         let playlist_id = id.clone();
-        self.session.pending_collection = Some(playlist_id.clone());
-        self.session.status = None;
+        self.pending_collection = Some(playlist_id.clone());
+        cx.emit(PlaybackEvent::StateChanged);
         let client = self.client.clone();
         self.collection_task = Some(cx.spawn(async move |this, cx| {
             let result = client.playlist(&token, &playlist_id).await;
@@ -112,60 +491,90 @@ impl SoundCumulus {
                 if this.collection_generation != generation {
                     return;
                 }
-                this.session.pending_collection = None;
+                this.pending_collection = None;
                 match result {
                     Ok(playlist) => {
                         if let Some(first_track) = playlist.tracks.first().cloned() {
-                            this.session.queue_collection = Some(playlist.id);
-                            this.session.queue_favorites_generation = None;
-                            this.session.queue = playlist.tracks;
-                            this.session.queue_index = 0;
-                            this.session.play_order.reset(this.session.queue.len(), 0);
+                            this.queue_collection = Some(playlist.id);
+                            this.queue_favorites_generation = None;
+                            this.queue = this.make_queue_entries(playlist.tracks);
+                            this.queue_index = 0;
+                            this.play_order.reset(this.queue.len(), 0);
+                            cx.emit(PlaybackEvent::QueueChanged);
                             this.play_track(first_track, cx);
                         } else {
-                            this.session.status =
-                                Some("This playlist has no playable tracks.".into());
+                            cx.emit(PlaybackEvent::Error(PlayerError::Api(
+                                crate::soundcloud::ApiError::NoPlayableStream,
+                            )));
                         }
                     }
-                    Err(error) => this.session.status = Some(error.to_string()),
+                    Err(error) => cx.emit(PlaybackEvent::Error(PlayerError::Api(error))),
                 }
+                cx.emit(PlaybackEvent::StateChanged);
                 cx.notify();
             });
         }));
         cx.notify();
     }
 
-    pub(super) fn play_from_list(&mut self, track: Track, cx: &mut Context<Self>) {
-        self.cancel_pending_collection();
-        if self.track_is_selected(&track) {
-            self.toggle_playback(cx);
+    pub fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
+        let Some(token) = self.token.clone() else {
+            cx.emit(PlaybackEvent::Error(PlayerError::Api(
+                crate::soundcloud::ApiError::Unauthorized,
+            )));
             return;
-        }
-        self.session.queue_collection = None;
-        self.session.queue_favorites_generation = (self.browse.page == Page::Library
-            && self.browse.library_tab == LibraryTab::Favorites
-            && self.browse.loading)
-            .then_some(self.request_generation)
-            .or_else(|| {
-                (matches!(self.browse.page, Page::Track(_))
-                    && self.browse.viewed_favorites_generation == Some(self.request_generation))
-                .then_some(self.request_generation)
+        };
+        self.stop_clock();
+        self.player.stop();
+        self.selected = Some(track.clone());
+        self.comments = Arc::from([]);
+        self.waveform = CachedWaveform::default();
+        self.position = Duration::ZERO;
+        self.comment_timeline.set_timestamps(std::iter::empty());
+        self.comment_timeline.reset(0);
+        self.state = PlaybackState::Loading {
+            play_when_ready: true,
+        };
+        self.pending_seek = None;
+        let generation = self.play_generation.bump();
+        self.player.set_volume(self.volume);
+
+        let details_client = self.client.clone();
+        let details_track = track.clone();
+        let details_token = token.clone();
+        let duration_ms = track.duration;
+        self.details_task = Some(cx.spawn(async move |this, cx| {
+            let (samples, comments) =
+                fetch_track_details(details_client, details_token, details_track).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.play_generation == generation {
+                    this.comment_timeline.set_timestamps(
+                        comments
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(ix, c)| c.timestamp.map(|ts| (ix, ts))),
+                    );
+                    this.waveform = CachedWaveform::build(&samples, &comments, duration_ms);
+                    this.comments = Arc::from(comments);
+                    cx.emit(PlaybackEvent::TrackChanged);
+                    cx.notify();
+                }
             });
-        if self.browse.tracks.iter().any(|item| item.id == track.id) {
-            self.session.queue = self.browse.tracks.clone();
-        } else if !self.session.queue.iter().any(|item| item.id == track.id) {
-            self.session.queue = vec![track.clone()];
-        }
-        self.session.queue_index = self
-            .session
-            .queue
-            .iter()
-            .position(|item| item.id == track.id)
-            .unwrap_or(0);
-        self.session
-            .play_order
-            .reset(self.session.queue.len(), self.session.queue_index);
-        self.play_track(track, cx);
+        }));
+
+        let stream_client = self.client.clone();
+        let history_track = track.clone();
+        let history_token = token.clone();
+        self.load_task = Some(cx.spawn(async move |this, cx| {
+            let result = audio::prepare_track_stream(&stream_client, &token, &track).await;
+            let _ = this.update(cx, |this, cx| {
+                this.finish_stream_load(generation, result, history_track, history_token, cx);
+            });
+        }));
+
+        cx.emit(PlaybackEvent::TrackChanged);
+        cx.emit(PlaybackEvent::StateChanged);
+        cx.notify();
     }
 
     fn finish_stream_load(
@@ -183,40 +592,48 @@ impl SoundCumulus {
             return;
         }
         let play_when_ready = matches!(
-            self.session.playback,
+            self.state,
             PlaybackState::Loading {
                 play_when_ready: true
             }
         );
-        self.session.playback = PlaybackState::Idle;
+        self.state = PlaybackState::Idle;
         match result {
             Ok(prepared) => match self.player.play_prepared(prepared) {
                 Ok(()) => {
-                    if let Some(timestamp) = self.session.pending_seek.take() {
-                        let target = std::time::Duration::from_millis(timestamp);
+                    if let Some(target) = self.pending_seek.take() {
                         match self.player.seek(target) {
                             Ok(outcome) => {
                                 if let Some(actual) = outcome.position() {
-                                    self.session.position = actual.as_secs_f64();
+                                    self.position = actual;
                                     self.comment_timeline
-                                        .reset(seconds_to_ms(self.session.position));
+                                        .reset(seconds_to_ms(actual.as_secs_f64()));
                                 }
                             }
-                            Err(error) => self.session.status = Some(error.to_string()),
+                            Err(error) => cx.emit(PlaybackEvent::Error(error)),
                         }
                     }
                     if play_when_ready {
-                        self.session.playback = PlaybackState::Playing;
+                        self.state = PlaybackState::Playing;
+                        self.ensure_clock(cx);
                     } else {
-                        self.session.playback = PlaybackState::Paused;
+                        self.state = PlaybackState::Paused;
                         self.player.pause();
+                        self.stop_clock();
                     }
                     self.record_track_play(history_track, history_token, cx);
                 }
-                Err(error) => self.session.status = Some(error.to_string()),
+                Err(error) => {
+                    self.stop_clock();
+                    cx.emit(PlaybackEvent::Error(error));
+                }
             },
-            Err(error) => self.session.status = Some(error.to_string()),
+            Err(error) => {
+                self.stop_clock();
+                cx.emit(PlaybackEvent::Error(error));
+            }
         }
+        cx.emit(PlaybackEvent::StateChanged);
         cx.notify();
     }
 
@@ -226,168 +643,74 @@ impl SoundCumulus {
         history_token: OAuthToken,
         cx: &Context<Self>,
     ) {
-        self.session
-            .session_history
+        self.session_history
             .retain(|track| track.id != history_track.id);
-        self.session
-            .session_history
-            .insert(0, history_track.clone());
+        self.session_history.insert(0, history_track.clone());
         let auth_generation = self.auth_generation;
         let client = self.client.clone();
-        self.play_history_task = Some(cx.spawn(async move |this, cx| {
+        self.history_task = Some(cx.spawn(async move |this, cx| {
             let result = client.record_play(&history_token, &history_track).await;
             let _ = this.update(cx, |this, cx| {
                 if this.auth_generation == auth_generation
                     && let Err(error) = result
                 {
-                    this.session.status = Some(error.to_string());
+                    cx.emit(PlaybackEvent::Error(PlayerError::Api(error)));
                     cx.notify();
                 }
             });
         }));
     }
 
-    pub(super) fn play_track(&mut self, track: Track, cx: &mut Context<Self>) {
-        let Some(token) = self.require_token(cx) else {
+    pub fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
+        let Some(duration_ms) = self.selected.as_ref().and_then(|track| track.duration) else {
             return;
         };
-        if matches!(self.browse.page, Page::Track(_))
-            && self.viewed_is_selected()
-            && !self.track_is_selected(&track)
-        {
-            self.set_viewed_track(track.clone(), cx);
+        let seconds = f64::from(fraction.clamp(0., 1.)) * ms_to_seconds(duration_ms);
+        self.seek_to_ms(seconds_to_ms(seconds), cx);
+    }
+
+    pub fn seek_to_ms(&mut self, position_ms: u64, cx: &mut Context<Self>) {
+        if self.selected.is_none() {
+            return;
         }
-        self.player.stop();
-        self.session.selected = Some(track.clone());
-        self.session.comments.clear();
-        self.session.waveform.clear();
-        self.session.position = 0.;
-        self.comment_timeline.set_timestamps(std::iter::empty());
-        self.comment_timeline.reset(0);
-        self.session.playback = PlaybackState::Loading {
-            play_when_ready: true,
-        };
-        self.session.pending_seek = None;
-        self.session.status = None;
-        let generation = self.play_generation.bump();
-        self.player
-            .set_volume(self.volume_slider.read(cx).value().end());
-        let details_client = self.client.clone();
-        let details_track = track.clone();
-        let details_token = token.clone();
-        self.play_details_task = Some(cx.spawn(async move |this, cx| {
-            let (waveform, comments) =
-                fetch_track_details(details_client, details_token, details_track).await;
-            let _ = this.update(cx, |this, cx| {
-                if this.play_generation == generation {
-                    this.comment_timeline.set_timestamps(
-                        comments
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(ix, comment)| comment.timestamp.map(|ts| (ix, ts))),
-                    );
-                    this.session.waveform = waveform;
-                    this.session.comments = comments;
-                    cx.notify();
+        let target = Duration::from_millis(position_ms);
+        if self.state.is_loading() {
+            self.pending_seek = Some(target);
+            self.position = target;
+            self.comment_timeline.reset(position_ms);
+            cx.emit(PlaybackEvent::PositionTick);
+            cx.notify();
+            return;
+        }
+        match self.player.seek(target) {
+            Ok(outcome) => {
+                if let Some(actual) = outcome.position() {
+                    self.position = actual;
+                    self.comment_timeline
+                        .reset(seconds_to_ms(actual.as_secs_f64()));
                 }
-            });
-        }));
-        let stream_client = self.client.clone();
-        let history_track = track.clone();
-        let history_token = token.clone();
-        self.play_task = Some(cx.spawn(async move |this, cx| {
-            let result = audio::prepare_track_stream(&stream_client, &token, &track).await;
-            let _ = this.update(cx, |this, cx| {
-                this.finish_stream_load(generation, result, history_track, history_token, cx);
-            });
-        }));
+                cx.emit(PlaybackEvent::PositionTick);
+            }
+            Err(error) => {
+                cx.emit(PlaybackEvent::Error(error));
+            }
+        }
         cx.notify();
     }
 
-    pub(super) fn seek_fraction(&mut self, fraction: f32, cx: &mut Context<Self>) {
-        if let Some(duration) = self
-            .session
-            .selected
-            .as_ref()
-            .and_then(|track| track.duration)
-        {
-            let position = f64::from(fraction.clamp(0., 1.)) * ms_to_seconds(duration);
-            let position_ms = seconds_to_ms(position);
-            if self.session.playback.is_loading() {
-                self.session.pending_seek = Some(position_ms);
-                self.session.position = position;
-                self.comment_timeline.reset(position_ms);
-            } else {
-                let target = std::time::Duration::from_millis(position_ms);
-                match self.player.seek(target) {
-                    Ok(outcome) => {
-                        if let Some(actual) = outcome.position() {
-                            self.session.position = actual.as_secs_f64();
-                            self.comment_timeline
-                                .reset(seconds_to_ms(self.session.position));
-                        }
-                    }
-                    Err(error) => {
-                        self.session.status = Some(error.to_string());
-                    }
-                }
-            }
-            cx.notify();
-        }
-    }
-
-    pub(super) fn seek_to_comment(
-        &mut self,
-        timestamp: u64,
-        detail: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if detail {
-            self.ensure_viewed_track_playing(cx);
-        }
-        if let Some(duration) = self
-            .session
-            .selected
-            .as_ref()
-            .and_then(|track| track.duration)
-            .filter(|&d| d > 0)
-        {
-            let fraction = clamped_ratio_f32(
-                timestamp.approx_as::<f64>().unwrap_or_inf(),
-                duration.approx_as::<f64>().unwrap_or_inf(),
-            );
-            self.seek_fraction(fraction, cx);
-            self.set_seek_sliders(fraction, window, cx);
-        }
-    }
-
-    pub(super) fn shift_queue(
-        &mut self,
-        forward: bool,
-        automatic: bool,
-        cx: &mut Context<Self>,
-    ) -> bool {
+    pub fn shift_queue(&mut self, forward: bool, automatic: bool, cx: &mut Context<Self>) -> bool {
         let index = if forward {
-            self.session.play_order.next(
-                self.session.queue.len(),
-                self.session.queue_index,
-                automatic,
-            )
+            self.play_order
+                .next(self.queue.len(), self.queue_index, automatic)
         } else {
-            self.session
-                .play_order
-                .previous(self.session.queue.len(), self.session.queue_index)
+            self.play_order.previous(self.queue.len(), self.queue_index)
         };
-        if let Some((index, track)) = index.and_then(|index| {
-            self.session
-                .queue
-                .get(index)
-                .cloned()
-                .map(|track| (index, track))
-        }) {
-            self.cancel_pending_collection();
-            self.session.queue_index = index;
+        if let Some((index, track)) =
+            index.and_then(|ix| self.queue.get(ix).map(|entry| (ix, entry.track.clone())))
+        {
+            self.cancel_pending_collection(cx);
+            self.queue_index = index;
+            cx.emit(PlaybackEvent::QueueChanged);
             self.play_track(track, cx);
             true
         } else {
@@ -395,115 +718,53 @@ impl SoundCumulus {
         }
     }
 
-    pub(super) fn toggle_playback(&mut self, cx: &mut Context<Self>) {
-        match self.session.playback {
+    pub fn toggle_playback(&mut self, cx: &mut Context<Self>) {
+        match self.state {
             PlaybackState::Loading { play_when_ready } => {
-                self.session.playback = PlaybackState::Loading {
+                self.state = PlaybackState::Loading {
                     play_when_ready: !play_when_ready,
                 };
             }
             PlaybackState::Idle => {
-                if let Some(track) = self.session.selected.clone() {
+                if let Some(track) = self.selected.clone() {
                     self.play_track(track, cx);
                     return;
                 }
             }
-            PlaybackState::Playing if self.session.selected.is_some() => {
+            PlaybackState::Playing if self.selected.is_some() => {
                 self.player.pause();
                 self.comment_timeline
-                    .reset(seconds_to_ms(self.session.position));
-                self.session.playback = PlaybackState::Paused;
+                    .reset(seconds_to_ms(self.position.as_secs_f64()));
+                self.state = PlaybackState::Paused;
+                self.stop_clock();
             }
-            PlaybackState::Paused if self.session.selected.is_some() => {
+            PlaybackState::Paused if self.selected.is_some() => {
                 self.player.play();
-                self.session.playback = PlaybackState::Playing;
+                self.state = PlaybackState::Playing;
+                self.ensure_clock(cx);
             }
             PlaybackState::Playing | PlaybackState::Paused => {}
         }
+        cx.emit(PlaybackEvent::StateChanged);
         cx.notify();
     }
 
-    fn tick_playing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(error) = self.player.take_error() {
-            self.session.playback = PlaybackState::Paused;
-            self.session.status = Some(error.to_string());
-            cx.notify();
-            return;
-        }
-        self.session.position = self.player.position();
-        self.comment_timeline.update(
-            seconds_to_ms(self.session.position),
-            self.timeline_epoch.elapsed(),
-        );
-        let ratio = self
-            .session
-            .selected
-            .as_ref()
-            .and_then(|track| track.duration)
-            .filter(|&value| value > 0)
-            .map_or(0., |duration| {
-                clamped_ratio_f32(self.session.position, ms_to_seconds(duration))
-            });
-        self.set_seek_sliders(ratio, window, cx);
-        let reached_end = self.player.finished()
-            || self
-                .session
-                .selected
-                .as_ref()
-                .and_then(|track| track.duration)
-                .is_some_and(|duration| {
-                    self.session.position > 1.
-                        && self.session.position >= ms_to_seconds(duration) - 0.25
-                });
-        if reached_end && !self.shift_queue(true, true, cx) {
-            self.session.playback = PlaybackState::Paused;
-        }
+    pub fn set_volume(&mut self, volume: f32, cx: &mut Context<Self>) {
+        self.volume = volume.clamp(0., 1.);
+        self.player.set_volume(self.volume);
         cx.notify();
     }
 
-    fn tick_clock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.browse.page.viewed_track().is_some()
-            && !self.viewed_is_selected()
-            && self.detail_seek_slider.read(cx).value().end() != 0.
-        {
-            self.detail_seek_slider
-                .update(cx, |slider, cx| slider.set_value(0., window, cx));
-        }
-        if !self.session.playback.is_playing()
-            && !self.session.playback.is_loading()
-            && self.viewed_is_selected()
-            && let Some(duration) = self
-                .browse
-                .page
-                .viewed_track()
-                .and_then(|track| track.duration)
-                .filter(|&d| d > 0)
-        {
-            let ratio = clamped_ratio_f32(self.session.position, ms_to_seconds(duration));
-            if (self.detail_seek_slider.read(cx).value().end() - ratio).abs() > 0.001 {
-                self.detail_seek_slider
-                    .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
-            }
-        }
-        if self.session.playback.is_playing() {
-            self.tick_playing(window, cx);
-        }
+    pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        self.play_order
+            .toggle_shuffle(self.queue.len(), self.queue_index);
+        cx.emit(PlaybackEvent::StateChanged);
+        cx.notify();
     }
 
-    pub fn start_clock(window: &Window, cx: &Context<Self>) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(std::time::Duration::from_millis(100))
-                    .await;
-                let alive = this.update_in(cx, |this, window, cx| {
-                    this.tick_clock(window, cx);
-                });
-                if alive.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
+    pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        self.play_order.cycle_repeat();
+        cx.emit(PlaybackEvent::StateChanged);
+        cx.notify();
     }
 }

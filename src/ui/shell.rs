@@ -1,6 +1,5 @@
-use super::components::{icon_button, keyboard_left_button, user_avatar};
-use super::keyboard::SIDEBAR_NAV;
-use super::{KeyboardRegion, Page, SoundCumulus};
+//! Root desktop shell: top `TitleBar`, sidebar, queue pane, and `Render` for
+//! [`WorkspaceView`].
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable, StyledExt};
 use gpui_kit::component::{ActiveTheme, TitleBar, button::Button, h_flex, input::Input, v_flex};
@@ -9,17 +8,11 @@ use gpui_kit::{
     Render, SharedString, Stateful, Styled, Window, div, px, uniform_list,
 };
 
-impl SoundCumulus {
-    fn is_region_cursor(&self, region: KeyboardRegion, index: usize) -> bool {
-        self.keyboard_selection_visible
-            && self.keyboard_region == region
-            && match region {
-                KeyboardRegion::Sidebar => self.sidebar_cursor == Some(index),
-                KeyboardRegion::Content => self.content_cursor == Some(index),
-                KeyboardRegion::Queue => self.queue_cursor == Some(index),
-            }
-    }
+use super::buttons::{icon_button, keyboard_left_button, user_avatar};
+use super::keyboard::{KeyboardRegion, SIDEBAR_NAV};
+use super::{Page, WorkspaceView};
 
+impl WorkspaceView {
     fn nav_button(
         &self,
         label: &'static str,
@@ -27,11 +20,11 @@ impl SoundCumulus {
         index: usize,
         cx: &Context<Self>,
     ) -> Button {
-        let focused = self.is_region_cursor(KeyboardRegion::Sidebar, index);
+        let focused = self.keyboard.is_focused(KeyboardRegion::Sidebar, index);
         keyboard_left_button(label, label, focused, cx)
             .selected(self.browse.page == page || focused)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.keyboard_region = KeyboardRegion::Content;
+                this.keyboard.set_region(KeyboardRegion::Content);
                 this.navigate_to(page.clone(), cx);
             }))
     }
@@ -60,7 +53,7 @@ impl SoundCumulus {
                 .text_color(cx.theme().muted_foreground)
                 .child("YOUR PLAYLISTS"),
         );
-        if self.session.user.is_none() {
+        if self.auth.user.is_none() {
             side = side.child(
                 div()
                     .text_sm()
@@ -68,16 +61,16 @@ impl SoundCumulus {
                     .child("Connect to see your playlists"),
             );
         }
-        if !self.session.playlists.is_empty() {
+        if !self.auth.playlists.is_empty() {
             side = side.child(
                 uniform_list(
                     "sidebar-playlists",
-                    self.session.playlists.len(),
+                    self.auth.playlists.len(),
                     cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
                         range
                             .filter_map(|ix| {
-                                let playlist = this.session.playlists.get(ix)?.clone();
-                                let focused = this.is_region_cursor(
+                                let playlist = this.auth.playlists.get(ix)?.clone();
+                                let focused = this.keyboard.is_focused(
                                     KeyboardRegion::Sidebar,
                                     ix.saturating_add(SIDEBAR_NAV.len()),
                                 );
@@ -91,7 +84,7 @@ impl SoundCumulus {
                                         )
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                this.keyboard_region = KeyboardRegion::Content;
+                                                this.keyboard.set_region(KeyboardRegion::Content);
                                                 this.open_playlist(playlist.clone(), cx);
                                             }),
                                         ),
@@ -110,7 +103,8 @@ impl SoundCumulus {
     }
 
     fn render_queue(&self, cx: &Context<Self>) -> AnyElement {
-        if self.session.queue.is_empty() {
+        let queue_len = self.playback.read(cx).queue().len();
+        if queue_len == 0 {
             return div()
                 .text_sm()
                 .text_color(cx.theme().muted_foreground)
@@ -119,27 +113,35 @@ impl SoundCumulus {
         }
         uniform_list(
             "queue",
-            self.session.queue.len(),
+            queue_len,
             cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                range
+                let playback = this.playback.read(cx);
+                let queue_index = playback.queue_index();
+                let slice: Vec<_> = range
                     .filter_map(|index| {
-                        let track = this.session.queue.get(index)?.clone();
-                        let focused = this.is_region_cursor(KeyboardRegion::Queue, index);
-                        Some(
-                            div().pb_1().child(
-                                keyboard_left_button(
-                                    SharedString::from(format!("queue-{index}-{}", track.id)),
-                                    track.title.clone(),
-                                    focused,
-                                    cx,
-                                )
-                                .selected(index == this.session.queue_index || focused)
-                                .on_click(cx.listener(
-                                    move |this, _, _, cx| {
-                                        this.select_queue_track(index, track.clone(), false, cx);
-                                    },
-                                )),
-                            ),
+                        let entry = playback.queue().get(index)?;
+                        Some((index, entry.id, entry.track.title.clone()))
+                    })
+                    .collect();
+                slice
+                    .into_iter()
+                    .map(|(index, entry_id, title)| {
+                        let focused = this.keyboard.is_focused(KeyboardRegion::Queue, index);
+                        div().pb_1().child(
+                            keyboard_left_button(
+                                SharedString::from(format!("queue-entry-{}", entry_id.0)),
+                                title,
+                                focused,
+                                cx,
+                            )
+                            .selected(index == queue_index || focused)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    this.playback.update(cx, |playback, cx| {
+                                        playback.select_queue_entry(index, false, cx);
+                                    });
+                                },
+                            )),
                         )
                     })
                     .collect::<Vec<_>>()
@@ -158,7 +160,7 @@ impl SoundCumulus {
             .w_56()
             .flex_shrink_0()
             .gap_2();
-        if let Some(user) = &self.session.user {
+        if let Some(user) = &self.auth.user {
             account = account
                 .child(user_avatar(user.avatar_url.as_deref(), px(32.), cx))
                 .child(
@@ -187,6 +189,8 @@ impl SoundCumulus {
     }
 
     fn top_bar(&self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
+        // Documented platform exception: macOS native traffic light buttons occupy
+        // a fixed OS inset in non-fullscreen client-decorated windows.
         let traffic_light_inset = if cfg!(target_os = "macos") && !window.is_fullscreen() {
             px(80.)
         } else {
@@ -212,14 +216,14 @@ impl SoundCumulus {
                                 .gap_2()
                                 .child(
                                     icon_button("go-back", IconName::ChevronLeft, "Back")
-                                        .disabled(self.session.back_stack.is_empty())
+                                        .disabled(!self.history.can_go_back())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.history_step(true, window, cx);
                                         })),
                                 )
                                 .child(
                                     icon_button("go-forward", IconName::ChevronRight, "Forward")
-                                        .disabled(self.session.forward_stack.is_empty())
+                                        .disabled(!self.history.can_go_forward())
                                         .on_click(cx.listener(|this, _, window, cx| {
                                             this.history_step(false, window, cx);
                                         })),
@@ -259,7 +263,7 @@ impl SoundCumulus {
             MouseButton::Left,
             cx.listener(move |this, _, _, cx| {
                 this.hide_keyboard_selection();
-                this.keyboard_region = region;
+                this.keyboard.set_region(region);
                 cx.notify();
             }),
         )
@@ -297,8 +301,9 @@ impl SoundCumulus {
     }
 }
 
-impl Render for SoundCumulus {
+impl Render for WorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_projection(window.rem_size());
         let root = div()
             .id("keyboard-root")
             .size_full()
@@ -311,7 +316,7 @@ impl Render for SoundCumulus {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, _, cx| {
-                    if this.keyboard_selection_visible {
+                    if this.keyboard.is_visible() {
                         this.hide_keyboard_selection();
                         cx.notify();
                     }
@@ -324,6 +329,6 @@ impl Render for SoundCumulus {
             .text_color(cx.theme().foreground)
             .child(self.top_bar(window, cx))
             .child(self.workspace_body(cx))
-            .child(self.player_bar(window, cx))
+            .child(self.player_bar.clone())
     }
 }

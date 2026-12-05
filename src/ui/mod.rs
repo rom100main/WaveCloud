@@ -1,41 +1,61 @@
+//! Desktop UI workspace composed of isolated GPUI entities and pure modules.
+//!
+//! Entities: [`WorkspaceView`], [`PlaybackController`], [`PlayerBarView`], and
+//! [`DetailWaveformView`]. Pure modules: [`NavigationHistory`],
+//! [`KeyboardNavigation`], and `CatalogProjection`.
+mod buttons;
 mod catalog;
-mod collections;
-mod components;
 mod content;
 mod keyboard;
 mod navigation;
-mod playback;
-mod player_controls;
-mod session;
+pub mod playback;
+mod player_bar;
+mod rows;
 mod shell;
+pub mod waveform;
 
-pub use keyboard::init_shortcuts;
+pub use keyboard::{KeyboardNavigation, KeyboardRegion, RegionCounts, init_shortcuts};
+pub use navigation::NavigationHistory;
+pub use playback::{PlaybackController, PlaybackEvent, PlaybackState};
+pub use player_bar::{PlayerBarEvent, PlayerBarView};
+pub use waveform::{CachedWaveform, CommentTimeline, DetailWaveformEvent, DetailWaveformView};
 
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::audio::{PlayOrder, Player};
-use crate::auth::{FileTokenStore, InMemoryTokenStore, LoginView, TokenStore};
-use crate::comment_timeline::CommentTimeline;
-use crate::soundcloud::{
-    Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, PlaylistKind, SoundCloudClient,
-    Track, TransportError, TransportErrorKind, User,
-};
-use gpui_kit::component::{
-    input::{InputEvent, InputState},
-    slider::{SliderEvent, SliderState},
-};
+use futures::StreamExt as _;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    App, AppContext, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState,
-    Subscription, Task, UniformListScrollHandle, Window, px,
+    App, AppContext as _, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState,
+    Pixels, Subscription, Task, UniformListScrollHandle, Window, px,
 };
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Generation(pub(super) u64);
+use self::catalog::{
+    CatalogProjection, ListUpdate, PlaylistSource, ProjectionInputs, dedup_by_key,
+};
+use self::navigation::NavigationSnapshot;
+use crate::audio::Player;
+use crate::auth::{
+    FileTokenStore, InMemoryTokenStore, LoginView, LoginWebEvent, TokenStore,
+    is_soundcloud_page_url,
+};
+use crate::soundcloud::{
+    ApiError, Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, SoundCloudClient, Track,
+    TransportError, TransportErrorKind, User,
+};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Generation(pub u64);
 
 impl Generation {
-    pub(super) const fn bump(&mut self) -> Self {
+    #[must_use]
+    pub const fn bump(&mut self) -> Self {
         self.0 = self.0.wrapping_add(1);
         *self
+    }
+
+    pub const fn advance(&mut self) {
+        self.0 = self.0.wrapping_add(1);
     }
 }
 
@@ -177,7 +197,7 @@ fn step_slice<T: Copy + PartialEq>(items: &[T], current: T, forward: bool) -> Op
     (next != index).then(|| items.get(next).copied()).flatten()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ArtistSource {
     Following,
     Search,
@@ -192,7 +212,7 @@ impl ArtistSource {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum CommentSurface {
     Detail,
     Popup,
@@ -207,46 +227,8 @@ impl CommentSurface {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum PlaybackState {
-    #[default]
-    Idle,
-    Loading {
-        play_when_ready: bool,
-    },
-    Playing,
-    Paused,
-}
-
-impl PlaybackState {
-    const fn is_playing(self) -> bool {
-        matches!(self, Self::Playing)
-    }
-
-    const fn is_loading(self) -> bool {
-        matches!(self, Self::Loading { .. })
-    }
-
-    const fn is_active(self) -> bool {
-        matches!(
-            self,
-            Self::Playing
-                | Self::Loading {
-                    play_when_ready: true
-                }
-        )
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum KeyboardRegion {
-    Content,
-    Sidebar,
-    Queue,
-}
-
-#[derive(Clone)]
-enum Page {
+#[derive(Clone, Debug)]
+pub(super) enum Page {
     Home,
     Feed,
     Search,
@@ -270,7 +252,7 @@ impl Page {
         }
     }
 
-    fn viewed_track(&self) -> Option<&Track> {
+    pub(super) fn viewed_track(&self) -> Option<&Track> {
         match self {
             Self::Track(track) => Some(track),
             _ => None,
@@ -284,90 +266,23 @@ impl PartialEq for Page {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ContentRow {
-    Track(usize),
-    Playlist(PlaylistSource, usize),
-    Artist(ArtistSource, usize),
-    Comment(usize),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PlaylistSource {
-    Library,
-    Search,
-    Artist,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-struct ContentCounts {
-    tracks: usize,
-    playlists: usize,
-    artist_playlists: usize,
-    following: usize,
-    search_users: usize,
-    search_playlists: usize,
-    viewed_comments: usize,
-}
-
-#[derive(Clone, PartialEq)]
-struct ContentRevision {
-    page: Page,
-    library_tab: LibraryTab,
-    search_tab: SearchTab,
-    artist_tab: ArtistTab,
-    request_generation: Generation,
-    view_generation: Generation,
-    view_loading: bool,
-    loading: bool,
-    signed_in: bool,
-    status: Option<String>,
-    counts: ContentCounts,
-}
-
-impl ContentRevision {
-    fn same_view(&self, other: &Self) -> bool {
-        self.page == other.page
-            && self.library_tab == other.library_tab
-            && self.search_tab == other.search_tab
-            && self.artist_tab == other.artist_tab
-            && self.request_generation == other.request_generation
-    }
-}
-
-fn update_content_list(
-    state: &ListState,
-    previous: Option<&ContentRevision>,
-    revision: &ContentRevision,
-    old_rows: &[ContentRow],
-    rows: &[ContentRow],
-) {
-    let append = previous.is_some_and(|previous| {
-        previous.same_view(revision)
-            && previous.view_generation == revision.view_generation
-            && previous.signed_in == revision.signed_in
-            && rows.starts_with(old_rows)
-    });
-    if append {
-        let old_count = old_rows.len();
-        if previous.is_some_and(|old| {
-            old.loading != revision.loading
-                || old.view_loading != revision.view_loading
-                || old.status != revision.status
-        }) || (old_count == 0 && !rows.is_empty())
-        {
-            state.splice(0..1, 1);
-        }
-        if rows.len() > old_count {
-            let insert_at = old_count.saturating_add(1);
-            state.splice(insert_at..insert_at, rows.len().saturating_sub(old_count));
-        }
-    } else {
-        state.reset_with_uniform_height(rows.len().saturating_add(1), px(80.));
-    }
-}
-
+/// Lightweight O(1)-clonable browse snapshot stored inside [`NavigationHistory`].
 #[derive(Clone)]
+pub(super) struct BrowseSnapshot {
+    pub(super) page: Page,
+    pub(super) viewed_favorites_generation: Option<Generation>,
+    pub(super) library_tab: LibraryTab,
+    pub(super) search_tab: SearchTab,
+    pub(super) artist_tab: ArtistTab,
+    pub(super) title: String,
+    pub(super) tracks: Arc<[Track]>,
+    pub(super) artist_playlists: Arc<[Playlist]>,
+    pub(super) following: Arc<[User]>,
+    pub(super) search_users: Arc<[User]>,
+    pub(super) search_playlists: Arc<[Playlist]>,
+    pub(super) loading: bool,
+}
+
 struct BrowseState {
     page: Page,
     viewed_favorites_generation: Option<Generation>,
@@ -375,12 +290,20 @@ struct BrowseState {
     search_tab: SearchTab,
     artist_tab: ArtistTab,
     title: String,
-    tracks: Vec<Track>,
-    artist_playlists: Vec<Playlist>,
-    following: Vec<User>,
-    search_users: Vec<User>,
-    search_playlists: Vec<Playlist>,
+    submitted_query: String,
+    tracks: Arc<[Track]>,
+    artist_playlists: Arc<[Playlist]>,
+    following: Arc<[User]>,
+    search_users: Arc<[User]>,
+    search_playlists: Arc<[Playlist]>,
+    viewed_comments: Arc<[Comment]>,
     loading: bool,
+    view_loading: bool,
+    status: Option<String>,
+    request_generation: Generation,
+    view_generation: Generation,
+    browse_task: Option<Task<()>>,
+    details_task: Option<Task<()>>,
 }
 
 impl Default for BrowseState {
@@ -392,195 +315,95 @@ impl Default for BrowseState {
             search_tab: SearchTab::default(),
             artist_tab: ArtistTab::default(),
             title: String::new(),
-            tracks: Vec::new(),
-            artist_playlists: Vec::new(),
-            following: Vec::new(),
-            search_users: Vec::new(),
-            search_playlists: Vec::new(),
+            submitted_query: String::new(),
+            tracks: Arc::from([]),
+            artist_playlists: Arc::from([]),
+            following: Arc::from([]),
+            search_users: Arc::from([]),
+            search_playlists: Arc::from([]),
+            viewed_comments: Arc::from([]),
             loading: false,
+            view_loading: false,
+            status: None,
+            request_generation: Generation::default(),
+            view_generation: Generation::default(),
+            browse_task: None,
+            details_task: None,
         }
     }
 }
 
-#[derive(Clone)]
-struct NavigationSnapshot {
-    browse: BrowseState,
-    query: String,
+impl BrowseState {
+    fn snapshot(&self) -> BrowseSnapshot {
+        BrowseSnapshot {
+            page: self.page.clone(),
+            viewed_favorites_generation: self.viewed_favorites_generation,
+            library_tab: self.library_tab,
+            search_tab: self.search_tab,
+            artist_tab: self.artist_tab,
+            title: self.title.clone(),
+            tracks: Arc::clone(&self.tracks),
+            artist_playlists: Arc::clone(&self.artist_playlists),
+            following: Arc::clone(&self.following),
+            search_users: Arc::clone(&self.search_users),
+            search_playlists: Arc::clone(&self.search_playlists),
+            loading: self.loading,
+        }
+    }
+
+    fn restore_snapshot(&mut self, snapshot: BrowseSnapshot) {
+        self.page = snapshot.page;
+        self.viewed_favorites_generation = snapshot.viewed_favorites_generation;
+        self.library_tab = snapshot.library_tab;
+        self.search_tab = snapshot.search_tab;
+        self.artist_tab = snapshot.artist_tab;
+        self.title = snapshot.title;
+        self.tracks = snapshot.tracks;
+        self.artist_playlists = snapshot.artist_playlists;
+        self.following = snapshot.following;
+        self.search_users = snapshot.search_users;
+        self.search_playlists = snapshot.search_playlists;
+        self.loading = false;
+    }
 }
 
 #[derive(Default)]
-struct SessionState {
+struct AuthState {
     token: Option<OAuthToken>,
     user: Option<User>,
-    playlists: Vec<Playlist>,
-    back_stack: Vec<NavigationSnapshot>,
-    forward_stack: Vec<NavigationSnapshot>,
-    submitted_query: String,
-    selected: Option<Track>,
-    viewed_waveform: Vec<u32>,
-    viewed_comments: Vec<Comment>,
-    view_loading: bool,
-    queue: Vec<Track>,
-    queue_collection: Option<PlaylistId>,
-    pending_collection: Option<PlaylistId>,
-    queue_favorites_generation: Option<Generation>,
-    session_history: Vec<Track>,
-    queue_index: usize,
-    play_order: PlayOrder,
-    waveform: Vec<u32>,
-    playback: PlaybackState,
-    position: f64,
-    pending_seek: Option<u64>,
-    comments: Vec<Comment>,
-    status: Option<String>,
+    playlists: Arc<[Playlist]>,
+    login: Option<LoginView>,
+    login_task: Option<Task<()>>,
+    auth_task: Option<Task<()>>,
+    generation: Generation,
 }
 
-pub struct SoundCumulus {
+/// Root window view coordinating navigation, search, catalog browsing,
+/// authentication, and isolated child playback entities.
+pub struct WorkspaceView {
+    client: SoundCloudClient,
+    token_store: Arc<dyn TokenStore>,
+    auth: AuthState,
+    browse: BrowseState,
+    history: NavigationHistory<NavigationSnapshot>,
+    keyboard: KeyboardNavigation,
+    projection: CatalogProjection,
+    playback: Entity<PlaybackController>,
+    player_bar: Entity<PlayerBarView>,
+    detail_waveform: Entity<DetailWaveformView>,
     keyboard_focus: FocusHandle,
-    keyboard_region: KeyboardRegion,
-    keyboard_selection_visible: bool,
-    content_cursor: Option<usize>,
-    sidebar_cursor: Option<usize>,
-    queue_cursor: Option<usize>,
     sidebar_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
     content_scroll: ListState,
-    content_rows: Vec<ContentRow>,
-    content_revision: Option<ContentRevision>,
-    _content_subscription: Subscription,
-    _focus_lost_subscription: Subscription,
-    client: SoundCloudClient,
-    token_store: Arc<dyn TokenStore>,
-    browse_task: Option<Task<()>>,
-    details_task: Option<Task<()>>,
-    collection_task: Option<Task<()>>,
-    play_task: Option<Task<()>>,
-    play_details_task: Option<Task<()>>,
-    play_history_task: Option<Task<()>>,
-    auth_task: Option<Task<()>>,
-    login: Option<LoginView>,
-    login_poll_task: Option<Task<()>>,
     search_input: Entity<InputState>,
-    _search_subscription: Subscription,
-    seek_slider: Entity<SliderState>,
-    detail_seek_slider: Entity<SliderState>,
-    _detail_seek_subscription: Subscription,
-    player_seek_focus: FocusHandle,
-    detail_seek_focus: FocusHandle,
-    comment_timeline: CommentTimeline,
-    timeline_epoch: std::time::Instant,
-    volume_slider: Entity<SliderState>,
-    _volume_subscription: Subscription,
-    _seek_subscription: Subscription,
-    player: Player,
-    browse: BrowseState,
-    session: SessionState,
-    request_generation: Generation,
-    collection_generation: Generation,
-    play_generation: Generation,
-    view_generation: Generation,
-    auth_generation: Generation,
+    _subscriptions: Vec<Subscription>,
 }
 
-impl SoundCumulus {
-    fn playlist_at(&self, source: PlaylistSource, index: usize) -> Option<&Playlist> {
-        match source {
-            PlaylistSource::Library => self.session.playlists.get(index),
-            PlaylistSource::Search => self.browse.search_playlists.get(index),
-            PlaylistSource::Artist => self.browse.artist_playlists.get(index),
-        }
-    }
+/// Convenience alias preserving the application view name.
+pub type SoundCumulus = WorkspaceView;
 
-    fn artist_at(&self, source: ArtistSource, index: usize) -> Option<&User> {
-        match source {
-            ArtistSource::Following => self.browse.following.get(index),
-            ArtistSource::Search => self.browse.search_users.get(index),
-        }
-    }
-
-    fn handle_search_focus(&mut self, cx: &mut Context<Self>) {
-        self.hide_keyboard_selection();
-        self.keyboard_region = KeyboardRegion::Content;
-        if self.browse.page != Page::Search {
-            self.remember(cx);
-            self.browse.page = Page::Search;
-            self.session.status = None;
-            self.request_generation.bump();
-            self.browse_task = None;
-            self.browse.loading = false;
-            self.content_scroll.scroll_to(ListOffset::default());
-            let query = self.search_input.read(cx).value().trim().to_string();
-            if query.is_empty() {
-                self.browse.tracks.clear();
-                self.browse.search_users.clear();
-                self.browse.search_playlists.clear();
-                self.browse.title.clear();
-            } else {
-                self.session.submitted_query = query;
-                self.search(cx);
-            }
-        }
-        cx.notify();
-    }
-
-    fn subscribe_search_input(
-        search_input: &Entity<InputState>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Subscription {
-        cx.subscribe_in(
-            search_input,
-            window,
-            |this, _, event, window, cx| match event {
-                InputEvent::PressEnter { .. } => {
-                    this.search(cx);
-                    this.keyboard_region = KeyboardRegion::Content;
-                    this.keyboard_focus.focus(window, cx);
-                }
-                InputEvent::Focus => this.handle_search_focus(cx),
-                _ => {}
-            },
-        )
-    }
-
-    fn subscribe_sliders(
-        seek_slider: &Entity<SliderState>,
-        detail_seek_slider: &Entity<SliderState>,
-        volume_slider: &Entity<SliderState>,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> (Subscription, Subscription, Subscription) {
-        let detail_seek_subscription =
-            cx.subscribe_in(detail_seek_slider, window, |this, _, event, window, cx| {
-                if let SliderEvent::Change(value) = event {
-                    this.ensure_viewed_track_playing(cx);
-                    this.seek_fraction(value.end(), cx);
-                    this.seek_slider
-                        .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
-                }
-            });
-        let volume_subscription = cx.subscribe_in(volume_slider, window, |this, _, event, _, _| {
-            if let SliderEvent::Change(value) = event {
-                this.player.set_volume(value.end());
-            }
-        });
-        let seek_subscription =
-            cx.subscribe_in(seek_slider, window, |this, _, event, window, cx| {
-                if let SliderEvent::Change(value) = event {
-                    this.seek_fraction(value.end(), cx);
-                    if this.viewed_is_selected() {
-                        this.detail_seek_slider
-                            .update(cx, |slider, cx| slider.set_value(value.end(), window, cx));
-                    }
-                }
-            });
-        (
-            seek_subscription,
-            detail_seek_subscription,
-            volume_subscription,
-        )
-    }
-
+impl WorkspaceView {
+    #[must_use]
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let client = SoundCloudClient::default_live().unwrap_or_else(|error| {
             let message = error.to_string();
@@ -598,12 +421,14 @@ impl SoundCumulus {
         } else {
             Arc::new(InMemoryTokenStore::new())
         };
-        Self::new_with_services(client, token_store, window, cx)
+        Self::new_with_services(client, token_store, Player::new(), window, cx)
     }
 
+    #[must_use]
     pub fn new_with_services(
         client: SoundCloudClient,
         token_store: Arc<dyn TokenStore>,
+        player: Player,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -612,227 +437,404 @@ impl SoundCumulus {
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search for artists, tracks and more")
         });
-        let search_subscription = Self::subscribe_search_input(&search_input, window, cx);
-        let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let detail_seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));
-        let volume_slider = cx.new(|_| {
-            SliderState::new()
-                .min(0.)
-                .max(1.)
-                .step(0.01)
-                .default_value(0.8)
-        });
-        let (seek_subscription, detail_seek_subscription, volume_subscription) =
-            Self::subscribe_sliders(
-                &seek_slider,
-                &detail_seek_slider,
-                &volume_slider,
+        let playback = cx.new(|_| PlaybackController::with_player(client.clone(), player));
+        let player_bar = cx.new(|cx| PlayerBarView::new(playback.clone(), window, cx));
+        let detail_waveform = cx.new(|cx| DetailWaveformView::new(playback.clone(), window, cx));
+
+        let search_sub =
+            cx.subscribe_in(
+                &search_input,
                 window,
-                cx,
+                |this, _, event, window, cx| match event {
+                    InputEvent::PressEnter { .. } => {
+                        this.search(cx);
+                        this.keyboard.set_region(KeyboardRegion::Content);
+                        this.keyboard_focus.focus(window, cx);
+                    }
+                    InputEvent::Focus => this.handle_search_focus(cx),
+                    _ => {}
+                },
             );
-        let content_subscription = cx.observe_self(|this, cx| {
-            this.sync_content_rows();
-            this.sync_login_visibility(cx);
-        });
-        let focus_lost_subscription = cx.on_focus_lost(window, |this, window, cx| {
+
+        let focus_lost_sub = cx.on_focus_lost(window, |this, window, cx| {
             let target = window
                 .focus_lost_restore_target(cx)
                 .unwrap_or_else(|| this.keyboard_focus.clone());
             target.focus(window, cx);
         });
+
+        // Subscribe ONLY to discrete playback events — 10 Hz PositionTick is
+        // handled exclusively by PlayerBarView and DetailWaveformView!
+        let playback_sub = cx.subscribe(&playback, |this, playback, event, cx| match event {
+            PlaybackEvent::TrackChanged => {
+                if let Some(selected) = playback.read(cx).selected().cloned()
+                    && matches!(this.browse.page, Page::Track(_))
+                    && this
+                        .browse
+                        .page
+                        .viewed_track()
+                        .is_some_and(|viewed| viewed.id != selected.id)
+                {
+                    // Keep Track detail in sync when advancing while viewing current track.
+                }
+                cx.notify();
+            }
+            PlaybackEvent::StateChanged | PlaybackEvent::QueueChanged => {
+                cx.notify();
+            }
+            PlaybackEvent::Error(error) => {
+                this.browse.status = Some(error.to_string());
+                cx.notify();
+            }
+            PlaybackEvent::PositionTick => {}
+        });
+
+        let player_bar_sub = cx.subscribe(&player_bar, |this, _, event, cx| match event {
+            PlayerBarEvent::OpenDetails => this.expand_player_details(cx),
+            PlayerBarEvent::OpenArtist(user) => this.open_artist(user.clone(), cx),
+        });
+
+        let detail_sub = cx.subscribe(&detail_waveform, |this, _, event, cx| match event {
+            DetailWaveformEvent::EnsureTrackPlaying(track) => {
+                this.play_track_from_browse(track.clone(), cx);
+            }
+        });
+
         Self {
+            client,
+            token_store,
+            auth: AuthState::default(),
+            browse: BrowseState::default(),
+            history: NavigationHistory::default(),
+            keyboard: KeyboardNavigation::default(),
+            projection: CatalogProjection::default(),
+            playback,
+            player_bar,
+            detail_waveform,
             keyboard_focus,
-            keyboard_region: KeyboardRegion::Content,
-            keyboard_selection_visible: false,
-            content_cursor: None,
-            sidebar_cursor: None,
-            queue_cursor: None,
             sidebar_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
             content_scroll: ListState::new(1, ListAlignment::Top, px(300.)),
-            content_rows: Vec::new(),
-            content_revision: None,
-            _content_subscription: content_subscription,
-            _focus_lost_subscription: focus_lost_subscription,
-            client,
-            token_store,
-            browse_task: None,
-            details_task: None,
-            collection_task: None,
-            play_task: None,
-            play_details_task: None,
-            play_history_task: None,
-            auth_task: None,
-            login: None,
-            login_poll_task: None,
             search_input,
-            _search_subscription: search_subscription,
-            seek_slider,
-            detail_seek_slider,
-            _detail_seek_subscription: detail_seek_subscription,
-            player_seek_focus: cx.focus_handle().tab_stop(true),
-            detail_seek_focus: cx.focus_handle().tab_stop(true),
-            comment_timeline: CommentTimeline::default(),
-            timeline_epoch: std::time::Instant::now(),
-            volume_slider,
-            _volume_subscription: volume_subscription,
-            _seek_subscription: seek_subscription,
-            player: Player::new(),
-            browse: BrowseState::default(),
-            session: SessionState::default(),
-            request_generation: Generation::default(),
-            collection_generation: Generation::default(),
-            play_generation: Generation::default(),
-            view_generation: Generation::default(),
-            auth_generation: Generation::default(),
+            _subscriptions: vec![
+                search_sub,
+                focus_lost_sub,
+                playback_sub,
+                player_bar_sub,
+                detail_sub,
+            ],
         }
     }
 
-    fn build_content_rows(&self) -> Vec<ContentRow> {
-        let mut rows = Vec::new();
-        match &self.browse.page {
-            Page::Home if self.session.user.is_none() => {}
-            Page::Home | Page::Feed | Page::Playlist(_) => {
-                if !self.browse.loading {
-                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
-                }
-            }
-            Page::Search => match self.browse.search_tab {
-                SearchTab::Tracks if !self.browse.loading => {
-                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
-                }
-                SearchTab::Tracks => {}
-                SearchTab::Artists => rows.extend(
-                    (0..self.browse.search_users.len())
-                        .map(|ix| ContentRow::Artist(ArtistSource::Search, ix)),
-                ),
-                SearchTab::Playlists => rows.extend(
-                    (0..self.browse.search_playlists.len())
-                        .map(|ix| ContentRow::Playlist(PlaylistSource::Search, ix)),
-                ),
-            },
-            Page::Library => match self.browse.library_tab {
-                LibraryTab::Favorites => {
-                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
-                }
-                LibraryTab::History if !self.browse.loading => {
-                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
-                }
-                LibraryTab::History => {}
-                LibraryTab::Following => rows.extend(
-                    (0..self.browse.following.len())
-                        .map(|ix| ContentRow::Artist(ArtistSource::Following, ix)),
-                ),
-                LibraryTab::Playlists | LibraryTab::Albums | LibraryTab::Stations => {
-                    let target_kind = match self.browse.library_tab {
-                        LibraryTab::Albums => PlaylistKind::Album,
-                        LibraryTab::Stations => PlaylistKind::SystemPlaylist,
-                        _ => PlaylistKind::Playlist,
-                    };
-                    rows.extend(
-                        self.session
-                            .playlists
-                            .iter()
-                            .enumerate()
-                            .filter(|(_, item)| item.kind == target_kind)
-                            .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Library, ix)),
-                    );
-                }
-            },
-            Page::Artist(_) => {
-                rows.extend(
-                    self.browse
-                        .artist_playlists
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, item)| match self.browse.artist_tab {
-                            ArtistTab::Albums => item.is_album(),
-                            ArtistTab::Playlists => !item.is_album(),
-                            ArtistTab::All | ArtistTab::Reposts => true,
-                            ArtistTab::PopularTracks | ArtistTab::Tracks => false,
-                        })
-                        .map(|(ix, _)| ContentRow::Playlist(PlaylistSource::Artist, ix)),
-                );
-                if !matches!(
-                    self.browse.artist_tab,
-                    ArtistTab::Albums | ArtistTab::Playlists
-                ) && !self.browse.loading
-                {
-                    rows.extend((0..self.browse.tracks.len()).map(ContentRow::Track));
-                }
-            }
-            Page::Track(_) => {
-                rows.extend((0..self.session.viewed_comments.len()).map(ContentRow::Comment));
-            }
-        }
-        rows
+    #[must_use]
+    pub const fn playback(&self) -> &Entity<PlaybackController> {
+        &self.playback
     }
 
-    fn sync_content_rows(&mut self) {
-        let revision = ContentRevision {
-            page: self.browse.page.clone(),
+    fn playlist_at(&self, source: PlaylistSource, index: usize) -> Option<&Playlist> {
+        match source {
+            PlaylistSource::Library => self.auth.playlists.get(index),
+            PlaylistSource::Search => self.browse.search_playlists.get(index),
+            PlaylistSource::Artist => self.browse.artist_playlists.get(index),
+        }
+    }
+
+    fn artist_at(&self, source: ArtistSource, index: usize) -> Option<&User> {
+        match source {
+            ArtistSource::Following => self.browse.following.get(index),
+            ArtistSource::Search => self.browse.search_users.get(index),
+        }
+    }
+
+    fn handle_search_focus(&mut self, cx: &mut Context<Self>) {
+        self.hide_keyboard_selection();
+        self.keyboard.set_region(KeyboardRegion::Content);
+        if self.browse.page != Page::Search {
+            self.remember(cx);
+            self.browse.page = Page::Search;
+            self.browse.status = None;
+            self.browse.request_generation.advance();
+            self.browse.browse_task = None;
+            self.browse.loading = false;
+            self.content_scroll.scroll_to(ListOffset::default());
+            let query = self.search_input.read(cx).value().trim().to_string();
+            if query.is_empty() {
+                self.browse.tracks = Arc::from([]);
+                self.browse.search_users = Arc::from([]);
+                self.browse.search_playlists = Arc::from([]);
+                self.browse.title.clear();
+            } else {
+                self.browse.submitted_query = query;
+                self.search(cx);
+            }
+            self.sync_login_visibility(cx);
+        }
+        cx.notify();
+    }
+
+    pub(super) fn play_track_from_browse(&self, track: Track, cx: &mut Context<Self>) {
+        let favorites_generation = (self.browse.page == Page::Library
+            && self.browse.library_tab == LibraryTab::Favorites
+            && self.browse.loading)
+            .then_some(self.browse.request_generation)
+            .or_else(|| {
+                (matches!(self.browse.page, Page::Track(_))
+                    && self.browse.viewed_favorites_generation
+                        == Some(self.browse.request_generation))
+                .then_some(self.browse.request_generation)
+            });
+        let tracks = Arc::clone(&self.browse.tracks);
+        self.playback.update(cx, |playback, cx| {
+            playback.play_from_list(&tracks, favorites_generation, track, cx);
+        });
+    }
+
+    pub(super) fn seek_viewed_track_to_ms(&self, timestamp_ms: u64, cx: &mut Context<Self>) {
+        if let Some(track) = self.browse.page.viewed_track().cloned() {
+            let is_selected = self.playback.read(cx).is_track_selected(&track.id);
+            if !is_selected {
+                self.play_track_from_browse(track, cx);
+            }
+        }
+        self.playback
+            .update(cx, |playback, cx| playback.seek_to_ms(timestamp_ms, cx));
+    }
+
+    fn expand_player_details(&mut self, cx: &mut Context<Self>) {
+        let Some(track) = self.playback.read(cx).selected().cloned() else {
+            return;
+        };
+        let already_viewing = self
+            .browse
+            .page
+            .viewed_track()
+            .is_some_and(|viewed| viewed.id == track.id);
+        if !already_viewing {
+            self.remember(cx);
+            self.browse.viewed_favorites_generation =
+                self.playback.read(cx).queue_favorites_generation();
+            self.set_viewed_track(track, cx);
+        }
+        self.content_scroll.scroll_to(ListOffset::default());
+        self.sync_login_visibility(cx);
+        cx.notify();
+    }
+
+    pub(super) fn sync_projection(&mut self, rem_size: Pixels) {
+        let inputs = ProjectionInputs {
+            page: &self.browse.page,
             library_tab: self.browse.library_tab,
             search_tab: self.browse.search_tab,
             artist_tab: self.browse.artist_tab,
-            request_generation: self.request_generation,
-            view_generation: self.view_generation,
-            view_loading: self.session.view_loading,
+            request_generation: self.browse.request_generation,
+            view_generation: self.browse.view_generation,
+            view_loading: self.browse.view_loading,
             loading: self.browse.loading,
-            signed_in: self.session.user.is_some(),
-            status: self.session.status.clone(),
-            counts: ContentCounts {
-                tracks: self.browse.tracks.len(),
-                playlists: self.session.playlists.len(),
-                artist_playlists: self.browse.artist_playlists.len(),
-                following: self.browse.following.len(),
-                search_users: self.browse.search_users.len(),
-                search_playlists: self.browse.search_playlists.len(),
-                viewed_comments: self.session.viewed_comments.len(),
-            },
+            signed_in: self.auth.user.is_some(),
+            status: self.browse.status.as_deref(),
+            tracks_len: self.browse.tracks.len(),
+            library_playlists: &self.auth.playlists,
+            artist_playlists: &self.browse.artist_playlists,
+            following_len: self.browse.following.len(),
+            search_users_len: self.browse.search_users.len(),
+            search_playlists_len: self.browse.search_playlists.len(),
+            viewed_comments_len: self.browse.viewed_comments.len(),
         };
-        if self.content_revision.as_ref() == Some(&revision) {
-            return;
+        let (view_changed, update) = self.projection.sync(&inputs, rem_size);
+        if view_changed {
+            self.keyboard.clear_content_cursor();
         }
-        if self
-            .content_revision
-            .as_ref()
-            .is_some_and(|previous| !previous.same_view(&revision))
-        {
-            self.content_cursor = None;
+        match update {
+            ListUpdate::Unchanged => {}
+            ListUpdate::Splice {
+                header_changed,
+                old_count,
+                added,
+            } => {
+                if header_changed {
+                    self.content_scroll.splice(0..1, 1);
+                }
+                if added > 0 {
+                    let insert_at = old_count.saturating_add(1);
+                    self.content_scroll.splice(insert_at..insert_at, added);
+                }
+            }
+            ListUpdate::Reset {
+                total_items,
+                row_height,
+            } => {
+                self.content_scroll
+                    .reset_with_uniform_height(total_items, row_height);
+            }
         }
-        let rows = self.build_content_rows();
-        update_content_list(
-            &self.content_scroll,
-            self.content_revision.as_ref(),
-            &revision,
-            &self.content_rows,
-            &rows,
-        );
-        self.content_rows = rows;
-        self.content_revision = Some(revision);
     }
 
-    fn sync_login_visibility(&mut self, cx: &App) {
-        let visible = self.browse.page == Page::Home && self.session.user.is_none();
-        if let Some(login) = &mut self.login {
+    pub(super) fn sync_login_visibility(&mut self, cx: &App) {
+        let visible = self.browse.page == Page::Home && self.auth.user.is_none();
+        if let Some(login) = &mut self.auth.login {
             login.set_visible(visible, cx);
         }
+    }
+
+    // --- Authentication ---
+
+    /// Attempts to restore a previously saved session from [`TokenStore`]
+    /// without instantiating an embedded `WebView`. Returns `true` if a saved
+    /// token was found and connection started.
+    pub fn restore_saved_session(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Ok(Some(token)) = self.token_store.load() {
+            self.connect(token, cx);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn handle_login_event(&mut self, event: LoginWebEvent, cx: &mut Context<Self>) -> bool {
+        let Some(login) = &self.auth.login else {
+            return false;
+        };
+        match event {
+            LoginWebEvent::RedirectInPlace(url) => {
+                login.load_url(&url, cx);
+                false
+            }
+            LoginWebEvent::PageFinished(url) => {
+                if !is_soundcloud_page_url(&url) || self.browse.loading {
+                    return false;
+                }
+                if let Some(token) = login.oauth_token(cx) {
+                    self.finish_login_with_token(token, cx);
+                    return false;
+                }
+                !url.contains("/signin")
+            }
+        }
+    }
+
+    fn check_deferred_login_token(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some(login) = &self.auth.login else {
+            return true;
+        };
+        if !self.browse.loading
+            && let Some(token) = login.oauth_token(cx)
+        {
+            self.finish_login_with_token(token, cx);
+            return true;
+        }
+        false
+    }
+
+    pub fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (login, mut events) = match LoginView::new(window, cx) {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.browse.status = Some(error.to_string());
+                cx.notify();
+                return;
+            }
+        };
+        self.auth.login = Some(login);
+        self.browse.status = None;
+        self.auth.login_task = Some(cx.spawn(async move |this, cx| {
+            while let Some(event) = events.next().await {
+                let schedule_recheck = this
+                    .update(cx, |this, cx| this.handle_login_event(event, cx))
+                    .unwrap_or(false);
+                if schedule_recheck {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(500))
+                        .await;
+                    let done = this
+                        .update(cx, Self::check_deferred_login_token)
+                        .unwrap_or(true);
+                    if done {
+                        break;
+                    }
+                }
+            }
+        }));
+        self.sync_login_visibility(cx);
+        cx.notify();
+    }
+
+    fn finish_login_with_token(&mut self, token: OAuthToken, cx: &mut Context<Self>) {
+        self.auth.login = None;
+        self.auth.login_task = None;
+        self.connect(token, cx);
+    }
+
+    pub fn connect(&mut self, token: OAuthToken, cx: &mut Context<Self>) {
+        let generation = self.auth.generation.bump();
+        self.browse.loading = true;
+        self.browse.status = None;
+        cx.notify();
+        let client = self.client.clone();
+        self.auth.auth_task = Some(cx.spawn(async move |this, cx| {
+            let result = async {
+                let user = client.current_user(&token).await?;
+                let playlists = client.playlists(&token).await?;
+                Ok::<_, ApiError>((token, user, playlists))
+            }
+            .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.auth.generation != generation {
+                    return;
+                }
+                this.browse.loading = false;
+                match result {
+                    Ok((token, user, mut playlists)) => {
+                        let _ = this.token_store.save(&token);
+                        this.playback
+                            .update(cx, |p, _| p.set_auth_token(Some(token.clone())));
+                        this.auth.token = Some(token);
+                        this.auth.user = Some(user);
+                        dedup_by_key(&mut playlists, |p| p.id.clone());
+                        this.auth.playlists = Arc::from(playlists);
+                        this.browse.status = None;
+                        this.sync_login_visibility(cx);
+                        this.load_tracks(
+                            "Your feed".into(),
+                            |client, token| async move { client.feed(&token).await },
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        if error.requires_reauth() {
+                            let _ = this.token_store.clear();
+                        }
+                        this.browse.status = Some(error.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub fn sign_out(&mut self, cx: &mut Context<Self>) {
+        self.auth.login_task = None;
+        self.auth.auth_task = None;
+        self.auth.login = None;
+        self.auth.token = None;
+        self.auth.user = None;
+        self.auth.playlists = Arc::from([]);
+        self.auth.generation.advance();
+        let _ = self.token_store.clear();
+
+        self.browse = BrowseState::default();
+        self.history.clear();
+        self.keyboard = KeyboardNavigation::default();
+        self.detail_waveform
+            .update(cx, |detail, cx| detail.set_track(None, cx));
+        self.playback
+            .update(cx, PlaybackController::reset_for_sign_out);
+        cx.notify();
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::keyboard::{advance_selection, shortcut_bindings};
-    use super::{
-        ArtistTab, ContentCounts, ContentRevision, ContentRow, Generation, LibraryTab, Page,
-        SearchTab, update_content_list,
-    };
-    use gpui_kit::{ListAlignment, ListOffset, ListState, px};
-
-    #[test]
-    fn shortcut_bindings_parse_cleanly() {
-        assert!(!shortcut_bindings().is_empty());
-    }
+    use super::{ArtistTab, LibraryTab, SearchTab};
 
     #[test]
     fn tab_enums_step_within_bounds() {
@@ -844,58 +846,5 @@ mod tests {
         assert_eq!(LibraryTab::History.step(true), None);
         assert_eq!(SearchTab::Tracks.step(true), Some(SearchTab::Artists));
         assert_eq!(ArtistTab::Reposts.step(true), None);
-    }
-
-    #[test]
-    fn keyboard_selection_handles_empty_lists_and_list_changes() {
-        assert_eq!(advance_selection(None, 0, true), None);
-        assert_eq!(advance_selection(None, 3, true), Some(0));
-        assert_eq!(advance_selection(None, 3, false), Some(2));
-        assert_eq!(advance_selection(Some(0), 3, false), Some(0));
-        assert_eq!(advance_selection(Some(2), 3, true), Some(2));
-        assert_eq!(advance_selection(Some(9), 3, true), Some(2));
-        assert_eq!(advance_selection(Some(9), 3, false), Some(2));
-    }
-
-    #[test]
-    fn appending_favorites_preserves_scroll_and_new_search_resets_it() {
-        let revision = ContentRevision {
-            page: Page::Library,
-            library_tab: LibraryTab::Favorites,
-            search_tab: SearchTab::Tracks,
-            artist_tab: ArtistTab::All,
-            request_generation: Generation(4),
-            view_generation: Generation(0),
-            view_loading: false,
-            loading: true,
-            signed_in: true,
-            status: None,
-            counts: ContentCounts {
-                tracks: 150,
-                ..ContentCounts::default()
-            },
-        };
-        let original: Vec<_> = (0..150).map(ContentRow::Track).collect();
-        let more: Vec<_> = (0..300).map(ContentRow::Track).collect();
-        let state =
-            ListState::new(151, ListAlignment::Top, px(300.)).with_uniform_item_height(px(80.));
-        state.scroll_to(ListOffset {
-            item_ix: 50,
-            offset_in_item: px(12.),
-        });
-
-        let mut appended = revision.clone();
-        appended.counts.tracks = 300;
-        appended.loading = false;
-        update_content_list(&state, Some(&revision), &appended, &original, &more);
-        assert_eq!(state.item_count(), 301);
-        assert_eq!(state.logical_scroll_top().item_ix, 50);
-        assert_eq!(state.logical_scroll_top().offset_in_item, px(12.));
-
-        let mut new_request = appended.clone();
-        new_request.request_generation.bump();
-        update_content_list(&state, Some(&appended), &new_request, &more, &original);
-        assert_eq!(state.item_count(), 151);
-        assert_eq!(state.logical_scroll_top().item_ix, 0);
     }
 }

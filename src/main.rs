@@ -77,9 +77,8 @@ fn main() {
             };
             if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SoundCumulus");
-                let view = cx.new(|cx| ui::SoundCumulus::new(window, cx));
+                let view = cx.new(|cx| ui::WorkspaceView::new(window, cx));
                 view.update(cx, |view, cx| {
-                    ui::SoundCumulus::start_clock(window, cx);
                     if !view.restore_saved_session(cx) {
                         view.start_login(window, cx);
                     }

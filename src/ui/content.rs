@@ -1,10 +1,5 @@
-use super::components::{count, muted_left_button, playback_artwork, user_avatar};
-use super::playback::seconds_to_ms;
-use super::{
-    ArtistTab, CommentSurface, ContentRow, KeyboardRegion, LibraryTab, Page, SearchTab,
-    SoundCumulus,
-};
-use crate::soundcloud::{Track, User};
+//! Main scrollable content area rendering Home, Feed, Search, Library,
+//! Playlist, Artist, and Track Detail views.
 use gpui_kit::base::{Selectable, StyledExt};
 use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, v_flex};
 use gpui_kit::prelude::FluentBuilder;
@@ -12,6 +7,13 @@ use gpui_kit::{
     AnyElement, Context, Div, IntoElement, ParentElement, SharedString, Styled, Window, div, list,
     px,
 };
+
+use super::buttons::{count, muted_left_button, playback_artwork, user_avatar};
+use super::catalog::ContentRow;
+use super::keyboard::KeyboardRegion;
+use super::waveform::render_comment_row;
+use super::{ArtistTab, CommentSurface, LibraryTab, Page, SearchTab, WorkspaceView};
+use crate::soundcloud::{Track, User};
 
 trait TabItem: Copy + PartialEq + 'static {
     fn id(self) -> &'static str;
@@ -48,7 +50,7 @@ impl TabItem for ArtistTab {
     }
 }
 
-impl SoundCumulus {
+impl WorkspaceView {
     pub(super) fn content(&self, cx: &Context<Self>) -> AnyElement {
         list(
             self.content_scroll.clone(),
@@ -60,16 +62,14 @@ impl SoundCumulus {
         .into_any_element()
     }
 
-    fn content_item(&self, index: usize, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn content_item(&self, index: usize, _window: &Window, cx: &Context<Self>) -> AnyElement {
         let Some(row_index) = index.checked_sub(1) else {
-            return self.content_header(window, cx);
+            return self.content_header(cx);
         };
-        let Some(row) = self.content_rows.get(row_index).copied() else {
+        let Some(row) = self.projection.rows().get(row_index).copied() else {
             return div().into_any_element();
         };
-        let focused = self.keyboard_selection_visible
-            && self.keyboard_region == KeyboardRegion::Content
-            && self.content_cursor == Some(row_index);
+        let focused = self.keyboard.is_focused(KeyboardRegion::Content, row_index);
         let item = match row {
             ContentRow::Track(ix) => self.browse.tracks.get(ix).map_or_else(
                 || div().into_any_element(),
@@ -83,14 +83,23 @@ impl SoundCumulus {
                 || div().into_any_element(),
                 |u| Self::artist_row(u, source.namespace(), focused, cx),
             ),
-            ContentRow::Comment(ix) => self.session.viewed_comments.get(ix).map_or_else(
+            ContentRow::Comment(ix) => self.browse.viewed_comments.get(ix).map_or_else(
                 || div().into_any_element(),
                 |comment| {
                     div()
                         .py_3()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .child(Self::comment_row(comment, ix, CommentSurface::Detail, cx))
+                        .child(render_comment_row(
+                            comment,
+                            ix,
+                            CommentSurface::Detail,
+                            Self::open_artist,
+                            |this, timestamp, _, cx| {
+                                this.seek_viewed_track_to_ms(timestamp, cx);
+                            },
+                            cx,
+                        ))
                         .into_any_element()
                 },
             ),
@@ -133,7 +142,7 @@ impl SoundCumulus {
             .child(div().text_color(cx.theme().muted_foreground).child(
                 "Discover tracks, keep up with artists and listen to your SoundCloud library.",
             ));
-        if let Some(user) = &self.session.user {
+        if let Some(user) = &self.auth.user {
             return content
                 .child(
                     div()
@@ -155,7 +164,7 @@ impl SoundCumulus {
                         .child("From your feed"),
                 );
         }
-        if let Some(login) = &self.login {
+        if let Some(login) = &self.auth.login {
             return content
                 .child(
                     div()
@@ -169,7 +178,8 @@ impl SoundCumulus {
                         .ghost()
                         .label("Cancel")
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.login = None;
+                            this.auth.login = None;
+                            this.auth.login_task = None;
                             cx.notify();
                         })),
                 );
@@ -282,15 +292,10 @@ impl SoundCumulus {
             .child(tabs)
     }
 
-    fn track_detail_header(
-        &self,
-        mut content: Div,
-        track: &Track,
-        window: &Window,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn track_detail_header(&self, mut content: Div, track: &Track, cx: &Context<Self>) -> Div {
         let artist = track.user.clone();
         let artwork_track = track.clone();
+        let active = self.playback.read(cx).is_track_active(&track.id);
         let artwork = playback_artwork(
             "detail-artwork",
             track
@@ -299,11 +304,11 @@ impl SoundCumulus {
                 .or(track.user.avatar_url.as_deref()),
             &track.title,
             px(160.),
-            self.track_is_active(track),
+            active,
             cx,
         )
         .on_click(cx.listener(move |this, _, _, cx| {
-            this.play_from_list(artwork_track.clone(), cx);
+            this.play_track_from_browse(artwork_track.clone(), cx);
         }));
         let stats = format!(
             "{} plays  ·  {} likes  ·  {} reposts  ·  {} comments  ·  {}",
@@ -313,11 +318,6 @@ impl SoundCumulus {
             count(track.comment_count),
             track.genre.as_deref().unwrap_or("Music")
         );
-        let position_ms = if self.track_is_selected(track) {
-            seconds_to_ms(self.session.position)
-        } else {
-            0
-        };
         content = content
             .child(
                 div().flex().gap_5().items_start().child(artwork).child(
@@ -348,7 +348,7 @@ impl SoundCumulus {
                         ),
                 ),
             )
-            .child(self.waveform_section(96., true, position_ms, track.duration, window, cx));
+            .child(self.detail_waveform.clone());
         if let Some(description) = &track.description
             && !description.is_empty()
         {
@@ -360,9 +360,9 @@ impl SoundCumulus {
             );
         }
         content = content.child(div().pt_4().text_xl().font_semibold().child("Comments"));
-        if self.session.viewed_comments.is_empty() {
+        if self.browse.viewed_comments.is_empty() {
             content = content.child(div().text_color(cx.theme().muted_foreground).child(
-                if self.session.view_loading {
+                if self.browse.view_loading {
                     "Loading comments…"
                 } else {
                     "No comments to show"
@@ -372,9 +372,9 @@ impl SoundCumulus {
         content
     }
 
-    fn content_header(&self, window: &Window, cx: &Context<Self>) -> AnyElement {
+    fn content_header(&self, cx: &Context<Self>) -> AnyElement {
         let mut content = v_flex().w_full().px_8().pt_8().pb_5().gap_5();
-        if let Some(status) = &self.session.status {
+        if let Some(status) = &self.browse.status {
             content = content.child(
                 div()
                     .p_3()
@@ -402,13 +402,13 @@ impl SoundCumulus {
                         .child(self.browse.title.clone()),
                 ),
             Page::Artist(user) => self.artist_header(content, user, cx),
-            Page::Track(track) => self.track_detail_header(content, track, window, cx),
+            Page::Track(track) => self.track_detail_header(content, track, cx),
         };
-        if self.content_rows.is_empty()
+        if self.projection.rows().is_empty()
             && (matches!(
                 self.browse.page,
                 Page::Feed | Page::Search | Page::Library | Page::Playlist(_) | Page::Artist(_)
-            ) || (self.browse.page == Page::Home && self.session.user.is_some()))
+            ) || (self.browse.page == Page::Home && self.auth.user.is_some()))
         {
             content = content.child(div().text_color(cx.theme().muted_foreground).child(
                 if self.browse.loading {
