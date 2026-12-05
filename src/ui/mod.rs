@@ -38,13 +38,11 @@ use self::catalog::{
     CatalogProjection, ListUpdate, PlaylistSource, ProjectionInputs, dedup_by_key,
 };
 use self::navigation::NavigationSnapshot;
-use crate::audio::Player;
 use crate::auth::{
     LoginView, LoginWebEvent, clear_token, is_soundcloud_page_url, load_token, save_token,
 };
 use crate::soundcloud::{
-    ApiError, Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, SoundCloudClient, Track,
-    TransportError, TransportErrorKind, User,
+    ApiError, Comment, OAuthToken, Playlist, PlaylistId, SoundCloudClient, Track, User,
 };
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -376,33 +374,13 @@ pub type SoundCumulus = WorkspaceView;
 
 impl WorkspaceView {
     #[must_use]
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let client = SoundCloudClient::default_live().unwrap_or_else(|error| {
-            let message = error.to_string();
-            let fallback = FakeTransport::with_handler(move |_| {
-                Err(TransportError::new(
-                    TransportErrorKind::Other,
-                    message.clone(),
-                ))
-            });
-            SoundCloudClient::new(Arc::new(fallback))
-        });
-        Self::new_with_services(client, Player::new(), window, cx)
-    }
-
-    #[must_use]
-    pub fn new_with_services(
-        client: SoundCloudClient,
-        player: Player,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    pub fn new(client: SoundCloudClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let keyboard_focus = cx.focus_handle();
         keyboard_focus.focus(window, cx);
         let search_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Search for artists, tracks and more")
         });
-        let playback = cx.new(|_| PlaybackController::with_player(client.clone(), player));
+        let playback = cx.new(|_| PlaybackController::new(client.clone()));
         let player_bar = cx.new(|cx| PlayerBarView::new(playback.clone(), window, cx));
         let detail_waveform = cx.new(|cx| DetailWaveformView::new(playback.clone(), window, cx));
 

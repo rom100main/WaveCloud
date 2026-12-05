@@ -1,27 +1,37 @@
-//! Deep async `SoundCloud` API client built over [`HttpTransport`].
+//! Async `SoundCloud` API client built directly on `reqwest` with a shared
+//! Tokio reactor for abort-on-drop cancellation from GPUI tasks.
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
-use http::Method;
-use http::header::{AUTHORIZATION, HeaderValue};
+use bytes::Bytes;
+use futures::{Stream, StreamExt as _};
+use reqwest::Method;
+use reqwest::header::{ACCEPT_RANGES, AUTHORIZATION, HeaderValue, RANGE, RETRY_AFTER};
+use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use url::Url;
+use url::{Host, Url};
 
-use super::transport::{
-    HttpRequest, HttpResponse, HttpTransport, ReqwestTransport, is_safe_https_domain_url,
-    sleep_abortable,
-};
 use super::types::{
-    ApiError, AudioStream, Comment, OAuthToken, Playlist, PlaylistId, PlaylistKind, StreamProtocol,
-    StreamQuality, Track, TrackId, Transcoding, User, UserId,
+    ApiError, AudioStream, Comment, OAuthToken, Playlist, PlaylistId, Track, TrackId, Transcoding,
+    TransportErrorKind, User, UserId,
 };
 
 const API_HOST: &str = "api-v2.soundcloud.com";
 const API_BASE: &str = "https://api-v2.soundcloud.com";
 const WAVEFORM_HOST: &str = "wave.sndcdn.com";
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const JSON_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_REDIRECT_HOPS: usize = 5;
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(10);
+const MAX_GET_RETRIES: usize = 2;
+const RETRY_BASE_MS: u64 = 250;
 const HYDRATE_BATCH_SIZE: usize = 50;
+const STREAM_CHANNEL_CAPACITY: usize = 16;
 
 const ALLOWED_MEDIA_HOST_SUFFIXES: &[&str] = &[
     "sndcdn.com",
@@ -30,6 +40,17 @@ const ALLOWED_MEDIA_HOST_SUFFIXES: &[&str] = &[
     "akamaized.net",
     "cloudfront.net",
 ];
+
+/// Boxed async byte stream returned by streaming audio media responses.
+pub type ByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, ApiError>> + Send>>;
+
+/// Streaming HTTP response returned for audio/playlist downloads.
+pub struct MediaResponse {
+    pub final_url: Url,
+    pub content_length: Option<u64>,
+    pub accept_ranges: bool,
+    pub body: ByteStream,
+}
 
 /// Bounds for paginated API requests to protect memory and avoid runaway loops.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,49 +68,50 @@ impl Default for PageLimit {
     }
 }
 
-/// Retry and backoff policy for idempotent `GET` requests.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetryPolicy {
-    pub max_retries: usize,
-    pub base_delay: Duration,
-    pub max_delay: Duration,
-}
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 
-impl Default for RetryPolicy {
-    fn default() -> Self {
-        Self {
-            max_retries: 2,
-            base_delay: Duration::from_millis(250),
-            max_delay: Duration::from_secs(10),
-        }
+impl<T> Future for AbortOnDrop<T> {
+    type Output = Result<T, tokio::task::JoinError>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.0).poll(cx)
     }
 }
 
-impl RetryPolicy {
-    /// Policy with retries enabled but zero sleep delay (useful in tests).
-    #[must_use]
-    pub const fn immediate(max_retries: usize) -> Self {
-        Self {
-            max_retries,
-            base_delay: Duration::ZERO,
-            max_delay: Duration::ZERO,
-        }
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
     }
+}
 
-    fn delay_for_attempt(&self, attempt: usize, retry_after: Option<Duration>) -> Duration {
-        if let Some(after) = retry_after {
-            return after.min(self.max_delay);
-        }
-        if self.base_delay.is_zero() || self.max_delay.is_zero() {
-            return Duration::ZERO;
-        }
-        let multiplier = 1_u32
-            .checked_shl(u32::try_from(attempt).unwrap_or(0))
-            .unwrap_or(u32::MAX);
-        let base_ms = u64::try_from(self.base_delay.as_millis()).unwrap_or(250);
-        let scaled = base_ms.saturating_mul(u64::from(multiplier));
-        let jitter = fastrand::u64(0..=scaled / 2);
-        Duration::from_millis(scaled.saturating_add(jitter)).min(self.max_delay)
+struct StreamPumpGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for StreamPumpGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> {
+    static RUNTIME: OnceLock<Result<tokio::runtime::Runtime, ()>> = OnceLock::new();
+    RUNTIME
+        .get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("soundcumulus-net")
+                .enable_all()
+                .build()
+                .map_err(|_| ())
+        })
+        .as_ref()
+        .map_err(|()| ApiError::Network(TransportErrorKind::Other))
+}
+
+async fn sleep_abortable(duration: Duration) {
+    if !duration.is_zero()
+        && let Ok(runtime) = shared_tokio_runtime()
+    {
+        let _ = AbortOnDrop(runtime.handle().spawn(tokio::time::sleep(duration))).await;
     }
 }
 
@@ -103,6 +125,14 @@ fn host_matches_suffix(host: &str, suffix: &str) -> bool {
                 .as_bytes()
                 .get(host.len().saturating_sub(suffix.len()).saturating_sub(1))
                 == Some(&b'.'))
+}
+
+fn is_safe_https_domain_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && matches!(url.host(), Some(Host::Domain(domain)) if !domain.is_empty())
 }
 
 /// Validates that an audio/HLS media URL uses HTTPS, has no userinfo or port,
@@ -135,18 +165,56 @@ fn validate_waveform_url(raw: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
-fn default_api_base() -> Url {
-    Url::parse(API_BASE).unwrap_or_else(|_| {
-        // Unreachable for compile-time constant valid URL, but avoids expect/unwrap lints.
-        Url::parse("https://api-v2.soundcloud.com/").unwrap_or_else(|_| unreachable_fallback_url())
-    })
+fn validate_api_url(raw: &str) -> Result<Url, ApiError> {
+    let url = Url::parse(raw).map_err(|_| ApiError::ProtocolViolation("invalid API URL"))?;
+    if !is_safe_https_domain_url(&url) || url.host_str() != Some(API_HOST) {
+        return Err(ApiError::ProtocolViolation("untrusted API host"));
+    }
+    Ok(url)
 }
 
-fn unreachable_fallback_url() -> Url {
-    // Only invoked if a hardcoded valid URL ever failed to parse.
-    let mut parts = String::from("https://");
-    parts.push_str(API_HOST);
-    Url::parse(&parts).unwrap_or_else(|_| std::process::abort())
+fn api_url(segments: &[&str], query: &[(&str, &str)]) -> Result<Url, ApiError> {
+    let mut url =
+        Url::parse(API_BASE).map_err(|_| ApiError::ProtocolViolation("invalid API base"))?;
+    {
+        let mut path = url
+            .path_segments_mut()
+            .map_err(|()| ApiError::ProtocolViolation("invalid API base"))?;
+        path.clear();
+        for segment in segments {
+            path.push(segment);
+        }
+    }
+    if !query.is_empty() {
+        let mut pairs = url.query_pairs_mut();
+        for (k, v) in query {
+            pairs.append_pair(k, v);
+        }
+    }
+    Ok(url)
+}
+
+fn parse_retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let seconds = headers
+        .get(RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse()
+        .ok()?;
+    Some(Duration::from_secs(seconds).min(MAX_RETRY_AFTER))
+}
+
+fn retry_delay(attempt: usize, retry_after: Option<Duration>) -> Duration {
+    if let Some(after) = retry_after {
+        return after.min(MAX_RETRY_AFTER);
+    }
+    let mult = 1_u32
+        .checked_shl(u32::try_from(attempt).unwrap_or(0))
+        .unwrap_or(u32::MAX);
+    let scaled = RETRY_BASE_MS.saturating_mul(u64::from(mult));
+    let jitter = fastrand::u64(0..=scaled / 2);
+    Duration::from_millis(scaled.saturating_add(jitter)).min(MAX_RETRY_AFTER)
 }
 
 const fn map_status_error(status: u16, retry_after: Option<Duration>) -> ApiError {
@@ -159,100 +227,104 @@ const fn map_status_error(status: u16, retry_after: Option<Duration>) -> ApiErro
     }
 }
 
-const fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 502 | 503 | 504)
+async fn pump_response_stream(
+    response: reqwest::Response,
+    tx: tokio::sync::mpsc::Sender<Result<Bytes, ApiError>>,
+) {
+    let mut stream = response.bytes_stream();
+    while let Some(item) = stream.next().await {
+        let mapped = item.map_err(|err| ApiError::from_reqwest(&err.without_url()));
+        if tx.send(mapped).await.is_err() {
+            break;
+        }
+    }
 }
 
-/// Async `SoundCloud` API client encapsulating transport, retries, pagination,
-/// URL policy, and wire-DTO conversion.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Page<T> {
+    Paginated {
+        collection: Vec<T>,
+        next_href: Option<String>,
+    },
+    Direct(Vec<T>),
+}
+
+impl<T> Page<T> {
+    fn into_parts(self) -> (Vec<T>, Option<String>) {
+        match self {
+            Self::Paginated {
+                collection,
+                next_href,
+            } => (collection, next_href),
+            Self::Direct(collection) => (collection, None),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct FeedItem {
+    track: Option<Track>,
+    playlist: Option<Playlist>,
+}
+
+#[derive(Deserialize)]
+struct LibraryItem {
+    playlist: Option<Playlist>,
+    system_playlist: Option<Playlist>,
+}
+
+#[derive(Deserialize)]
+struct WaveformBody {
+    #[serde(default)]
+    samples: Vec<u32>,
+}
+
+#[derive(Deserialize)]
+struct StreamUrlBody {
+    url: String,
+}
+
+/// Async `SoundCloud` API and media client backed by `reqwest`.
 #[derive(Clone)]
 pub struct SoundCloudClient {
-    transport: Arc<dyn HttpTransport>,
-    api_base: Url,
-    retry_policy: RetryPolicy,
+    http: reqwest::Client,
     client_id: Arc<RwLock<Option<String>>>,
 }
 
-impl std::fmt::Debug for SoundCloudClient {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SoundCloudClient")
-            .field("api_base", &self.api_base.as_str())
-            .field("retry_policy", &self.retry_policy)
-            .finish_non_exhaustive()
-    }
-}
-
 impl SoundCloudClient {
-    /// Creates a client backed by the provided [`HttpTransport`].
-    #[must_use]
-    pub fn new(transport: Arc<dyn HttpTransport>) -> Self {
-        Self {
-            transport,
-            api_base: default_api_base(),
-            retry_policy: RetryPolicy::default(),
-            client_id: Arc::new(RwLock::new(None)),
-        }
-    }
-
-    /// Creates a production client backed by [`ReqwestTransport`].
+    /// Creates a new `SoundCloudClient` configured with connect/read timeouts
+    /// and a strict HTTPS-only domain redirect policy.
     ///
     /// # Errors
-    /// Returns [`ApiError::Transport`] if the HTTP client cannot be initialized.
-    pub fn default_live() -> Result<Self, ApiError> {
-        let transport = ReqwestTransport::new()?;
-        Ok(Self::new(Arc::new(transport)))
-    }
-
-    #[must_use]
-    pub const fn with_retry_policy(mut self, policy: RetryPolicy) -> Self {
-        self.retry_policy = policy;
-        self
-    }
-
-    /// Returns a handle to the underlying transport for audio media streaming.
-    #[must_use]
-    pub fn transport(&self) -> Arc<dyn HttpTransport> {
-        Arc::clone(&self.transport)
-    }
-
-    /// Stores an optional session-derived `client_id` used only if an endpoint
-    /// rejects an OAuth-header-only request.
-    pub fn set_client_id(&self, client_id: Option<String>) {
-        if let Ok(mut guard) = self.client_id.write() {
-            *guard = client_id.filter(|id| !id.trim().is_empty());
-        }
+    /// Returns [`ApiError::Network`] if the HTTP client or Tokio runtime cannot
+    /// be initialized.
+    pub fn new() -> Result<Self, ApiError> {
+        let _ = shared_tokio_runtime()?;
+        let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+                attempt.error("too many redirects")
+            } else if !is_safe_https_domain_url(attempt.url()) {
+                attempt.error("unsafe redirect target")
+            } else {
+                attempt.follow()
+            }
+        });
+        let http = reqwest::Client::builder()
+            .user_agent("SoundCumulus/0.1")
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(READ_TIMEOUT)
+            .redirect(redirect_policy)
+            .build()
+            .map_err(|err| ApiError::from_reqwest(&err.without_url()))?;
+        Ok(Self {
+            http,
+            client_id: Arc::new(RwLock::new(None)),
+        })
     }
 
     fn current_client_id(&self) -> Option<String> {
         self.client_id.read().ok().and_then(|guard| guard.clone())
-    }
-
-    fn api_url(&self, segments: &[&str], query: &[(&str, &str)]) -> Result<Url, ApiError> {
-        let mut url = self.api_base.clone();
-        {
-            let mut path = url
-                .path_segments_mut()
-                .map_err(|()| ApiError::ProtocolViolation("API base cannot be a base URL"))?;
-            path.clear();
-            for segment in segments {
-                path.push(segment);
-            }
-        }
-        if !query.is_empty() {
-            let mut pairs = url.query_pairs_mut();
-            for (k, v) in query {
-                pairs.append_pair(k, v);
-            }
-        }
-        Ok(url)
-    }
-
-    fn validate_api_url(&self, raw: &str) -> Result<Url, ApiError> {
-        let url = Url::parse(raw).map_err(|_| ApiError::ProtocolViolation("invalid API URL"))?;
-        if !is_safe_https_domain_url(&url) || url.host_str() != self.api_base.host_str() {
-            return Err(ApiError::ProtocolViolation("untrusted API host"));
-        }
-        Ok(url)
     }
 
     fn auth_header(token: &OAuthToken) -> Result<HeaderValue, ApiError> {
@@ -260,30 +332,75 @@ impl SoundCloudClient {
             .map_err(|_| ApiError::ProtocolViolation("invalid OAuth token header"))
     }
 
-    async fn send_request(&self, request: HttpRequest) -> Result<HttpResponse, ApiError> {
-        let retryable_method = request.method == Method::GET;
-        let max_attempts = if retryable_method {
-            self.retry_policy.max_retries.saturating_add(1)
-        } else {
-            1
-        };
-
-        for attempt in 0..max_attempts {
-            let response = self.transport.send(request.clone()).await?;
-            if (200..300).contains(&response.status) {
-                return Ok(response);
+    async fn send_raw(
+        &self,
+        method: Method,
+        url: Url,
+        auth: Option<HeaderValue>,
+        range: Option<HeaderValue>,
+        json_body: Option<serde_json::Value>,
+        timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, ApiError> {
+        let http = self.http.clone();
+        let runtime = shared_tokio_runtime()?;
+        let join = AbortOnDrop(runtime.handle().spawn(async move {
+            let mut builder = http.request(method, url);
+            if let Some(auth) = auth {
+                builder = builder.header(AUTHORIZATION, auth);
             }
-            let has_more_attempts = attempt.saturating_add(1) < max_attempts;
-            if retryable_method && has_more_attempts && is_retryable_status(response.status) {
-                let delay = self
-                    .retry_policy
-                    .delay_for_attempt(attempt, response.retry_after);
-                sleep_abortable(delay).await;
+            if let Some(range) = range {
+                builder = builder.header(RANGE, range);
+            }
+            if let Some(body) = json_body {
+                builder = builder.json(&body);
+            }
+            if let Some(timeout) = timeout {
+                builder = builder.timeout(timeout);
+            }
+            builder
+                .send()
+                .await
+                .map_err(|err| ApiError::from_reqwest(&err.without_url()))
+        }));
+        join.await
+            .unwrap_or(Err(ApiError::Network(TransportErrorKind::Other)))
+    }
+
+    async fn get_bytes(&self, url: Url, token: Option<&OAuthToken>) -> Result<Bytes, ApiError> {
+        let auth = token.map(Self::auth_header).transpose()?;
+        let max_attempts = MAX_GET_RETRIES.saturating_add(1);
+        for attempt in 0..max_attempts {
+            let response = self
+                .send_raw(
+                    Method::GET,
+                    url.clone(),
+                    auth.clone(),
+                    None,
+                    None,
+                    Some(JSON_REQUEST_TIMEOUT),
+                )
+                .await?;
+            let status = response.status().as_u16();
+            if (200..300).contains(&status) {
+                let runtime = shared_tokio_runtime()?;
+                let join = AbortOnDrop(runtime.handle().spawn(async move {
+                    response
+                        .bytes()
+                        .await
+                        .map_err(|err| ApiError::from_reqwest(&err.without_url()))
+                }));
+                return join
+                    .await
+                    .unwrap_or(Err(ApiError::Network(TransportErrorKind::Other)));
+            }
+            let retry_after = parse_retry_after(response.headers());
+            let retryable = matches!(status, 429 | 502 | 503 | 504);
+            if retryable && attempt.saturating_add(1) < max_attempts {
+                sleep_abortable(retry_delay(attempt, retry_after)).await;
                 continue;
             }
-            return Err(map_status_error(response.status, response.retry_after));
+            return Err(map_status_error(status, retry_after));
         }
-
         Err(ApiError::ProtocolViolation("exhausted retry loop"))
     }
 
@@ -292,77 +409,125 @@ impl SoundCloudClient {
         url: Url,
         token: Option<&OAuthToken>,
     ) -> Result<T, ApiError> {
-        let mut request = HttpRequest::get(url).with_timeout(JSON_REQUEST_TIMEOUT);
-        if let Some(token) = token {
-            request = request.with_header(AUTHORIZATION, Self::auth_header(token)?);
-        }
-        let response = self.send_request(request).await?;
-        let bytes = response.body.into_bytes().await?;
+        let bytes = self.get_bytes(url, token).await?;
         serde_json::from_slice(&bytes).map_err(|_| ApiError::Decode)
     }
 
-    async fn visit_pages<T, F>(
+    /// Downloads a streaming audio or playlist response on the shared Tokio
+    /// runtime with abort-on-drop cancellation.
+    ///
+    /// # Errors
+    /// Returns [`ApiError`] on network, redirect, or non-2xx HTTP status failure.
+    pub async fn get_media(
         &self,
-        token: &OAuthToken,
-        first_url: Url,
-        limit: PageLimit,
-        mut on_page: F,
-    ) -> Result<(), ApiError>
-    where
-        T: DeserializeOwned,
-        F: FnMut(Vec<T>) -> bool,
-    {
-        let mut visited = HashSet::new();
-        let mut next = Some(first_url);
-        let mut pages_fetched = 0_usize;
-        let mut items_fetched = 0_usize;
-
-        while let Some(url) = next.take() {
-            if pages_fetched >= limit.max_pages || items_fetched >= limit.max_items {
-                break;
-            }
-            if !visited.insert(url.as_str().to_owned()) {
-                return Err(ApiError::ProtocolViolation("pagination loop detected"));
-            }
-            let page: wire::Page<T> = self.get_json(url, Some(token)).await?;
-            pages_fetched = pages_fetched.saturating_add(1);
-            let next_href = page.next_href().map(ToOwned::to_owned);
-            let mut items = page.items();
-            let remaining = limit.max_items.saturating_sub(items_fetched);
-            if items.len() > remaining {
-                items.truncate(remaining);
-            }
-            items_fetched = items_fetched.saturating_add(items.len());
-            let should_continue = on_page(items);
-            if !should_continue
-                || pages_fetched >= limit.max_pages
-                || items_fetched >= limit.max_items
-            {
-                break;
-            }
-            if let Some(href) = next_href {
-                let next_url = self.validate_api_url(&href)?;
-                if visited.contains(next_url.as_str()) {
-                    return Err(ApiError::ProtocolViolation("pagination loop detected"));
-                }
-                next = Some(next_url);
-            }
+        url: &Url,
+        range: Option<&str>,
+        timeout: Option<Duration>,
+    ) -> Result<MediaResponse, ApiError> {
+        let range_header = range
+            .map(|r| HeaderValue::from_str(r).map_err(|_| ApiError::ProtocolViolation("bad Range")))
+            .transpose()?;
+        let response = self
+            .send_raw(Method::GET, url.clone(), None, range_header, None, timeout)
+            .await?;
+        let status = response.status().as_u16();
+        if !(200..300).contains(&status) {
+            return Err(map_status_error(
+                status,
+                parse_retry_after(response.headers()),
+            ));
         }
-        Ok(())
+        let final_url = response.url().clone();
+        let content_length = response.content_length();
+        let accept_ranges = response
+            .headers()
+            .get(ACCEPT_RANGES)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("bytes"));
+        let runtime = shared_tokio_runtime()?;
+        let (tx, rx) = tokio::sync::mpsc::channel(STREAM_CHANNEL_CAPACITY);
+        let pump = runtime.handle().spawn(pump_response_stream(response, tx));
+        let body: ByteStream = Box::pin(futures::stream::unfold(
+            (rx, StreamPumpGuard(pump)),
+            |(mut rx, guard)| async move {
+                let item = rx.recv().await?;
+                Some((item, (rx, guard)))
+            },
+        ));
+        Ok(MediaResponse {
+            final_url,
+            content_length,
+            accept_ranges,
+            body,
+        })
     }
 
-    async fn all_pages<T: DeserializeOwned>(
+    fn paginate<T: DeserializeOwned + Send + 'static>(
+        &self,
+        token: OAuthToken,
+        first_url: Result<Url, ApiError>,
+        limit: PageLimit,
+    ) -> Pin<Box<dyn Stream<Item = Result<Vec<T>, ApiError>> + Send + '_>> {
+        let state = (first_url.map(Some), HashSet::new(), 0_usize, 0_usize);
+        Box::pin(futures::stream::unfold(
+            state,
+            move |(next_res, mut visited, mut pages, mut count)| {
+                let token = token.clone();
+                async move {
+                    let url = match next_res {
+                        Ok(Some(url)) => url,
+                        Ok(None) => return None,
+                        Err(err) => return Some((Err(err), (Ok(None), visited, pages, count))),
+                    };
+                    if pages >= limit.max_pages || count >= limit.max_items {
+                        return None;
+                    }
+                    if !visited.insert(url.as_str().to_owned()) {
+                        return Some((
+                            Err(ApiError::ProtocolViolation("pagination loop detected")),
+                            (Ok(None), visited, pages, count),
+                        ));
+                    }
+                    let page: Page<T> = match self.get_json(url, Some(&token)).await {
+                        Ok(page) => page,
+                        Err(err) => return Some((Err(err), (Ok(None), visited, pages, count))),
+                    };
+                    pages = pages.saturating_add(1);
+                    let (mut items, next_href) = page.into_parts();
+                    let remaining = limit.max_items.saturating_sub(count);
+                    if items.len() > remaining {
+                        items.truncate(remaining);
+                    }
+                    count = count.saturating_add(items.len());
+                    let next = if pages >= limit.max_pages || count >= limit.max_items {
+                        Ok(None)
+                    } else if let Some(href) = next_href {
+                        match validate_api_url(&href) {
+                            Ok(next_url) if visited.contains(next_url.as_str()) => {
+                                Err(ApiError::ProtocolViolation("pagination loop detected"))
+                            }
+                            Ok(next_url) => Ok(Some(next_url)),
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        Ok(None)
+                    };
+                    Some((Ok(items), (next, visited, pages, count)))
+                }
+            },
+        ))
+    }
+
+    async fn all_pages<T: DeserializeOwned + Send + 'static>(
         &self,
         token: &OAuthToken,
         first_url: Url,
-        limit: PageLimit,
     ) -> Result<Vec<T>, ApiError> {
         let mut items = Vec::new();
-        self.visit_pages(token, first_url, limit, |mut page: Vec<T>| {
-            items.append(&mut page);
-            true
-        })
-        .await?;
+        let mut pages = self.paginate(token.clone(), Ok(first_url), PageLimit::default());
+        while let Some(page) = pages.next().await {
+            items.append(&mut page?);
+        }
         Ok(items)
     }
 
@@ -371,9 +536,9 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn current_user(&self, token: &OAuthToken) -> Result<User, ApiError> {
-        let url = self.api_url(&["me"], &[])?;
-        let wire: wire::WireUser = self.get_json(url, Some(token)).await?;
-        Ok(wire.into())
+        let mut user: User = self.get_json(api_url(&["me"], &[])?, Some(token)).await?;
+        user.normalize();
+        Ok(user)
     }
 
     /// Fetches tracks from the authenticated user's stream feed.
@@ -381,12 +546,18 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn feed(&self, token: &OAuthToken) -> Result<Vec<Track>, ApiError> {
-        let url = self.api_url(&["stream"], &[("limit", "40")])?;
-        let page: wire::Page<wire::FeedItem> = self.get_json(url, Some(token)).await?;
+        let page: Page<FeedItem> = self
+            .get_json(api_url(&["stream"], &[("limit", "40")])?, Some(token))
+            .await?;
         Ok(page
-            .items()
+            .into_parts()
+            .0
             .into_iter()
-            .filter_map(|item| item.track.map(Track::from))
+            .filter_map(|item| {
+                let mut track = item.track?;
+                track.normalize();
+                Some(track)
+            })
             .collect())
     }
 
@@ -395,9 +566,16 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn search(&self, token: &OAuthToken, query: &str) -> Result<Vec<Track>, ApiError> {
-        let url = self.api_url(&["search", "tracks"], &[("q", query), ("limit", "30")])?;
-        let page: wire::Page<wire::WireTrack> = self.get_json(url, Some(token)).await?;
-        Ok(page.items().into_iter().map(Track::from).collect())
+        let url = api_url(&["search", "tracks"], &[("q", query), ("limit", "30")])?;
+        let mut tracks = self
+            .get_json::<Page<Track>>(url, Some(token))
+            .await?
+            .into_parts()
+            .0;
+        for track in &mut tracks {
+            track.normalize();
+        }
+        Ok(tracks)
     }
 
     /// Searches `SoundCloud` users.
@@ -409,9 +587,16 @@ impl SoundCloudClient {
         token: &OAuthToken,
         query: &str,
     ) -> Result<Vec<User>, ApiError> {
-        let url = self.api_url(&["search", "users"], &[("q", query), ("limit", "30")])?;
-        let page: wire::Page<wire::WireUser> = self.get_json(url, Some(token)).await?;
-        Ok(page.items().into_iter().map(User::from).collect())
+        let url = api_url(&["search", "users"], &[("q", query), ("limit", "30")])?;
+        let mut users = self
+            .get_json::<Page<User>>(url, Some(token))
+            .await?
+            .into_parts()
+            .0;
+        for user in &mut users {
+            user.normalize();
+        }
+        Ok(users)
     }
 
     /// Searches `SoundCloud` playlists.
@@ -423,12 +608,20 @@ impl SoundCloudClient {
         token: &OAuthToken,
         query: &str,
     ) -> Result<Vec<Playlist>, ApiError> {
-        let url = self.api_url(
+        let url = api_url(
             &["search", "playlists_without_albums"],
             &[("q", query), ("limit", "30")],
         )?;
-        let page: wire::Page<wire::WirePlaylist> = self.get_json(url, Some(token)).await?;
-        Ok(page.items().into_iter().map(Playlist::from).collect())
+        let mut playlists = self
+            .get_json::<Page<Playlist>>(url, Some(token))
+            .await?
+            .into_parts()
+            .0;
+        for playlist in &mut playlists {
+            playlist.normalize();
+            playlist.tracks.retain(|t| !t.is_stub());
+        }
+        Ok(playlists)
     }
 
     /// Fetches all playlists, albums, and stations in the user's library.
@@ -436,12 +629,22 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn playlists(&self, token: &OAuthToken) -> Result<Vec<Playlist>, ApiError> {
-        let url = self.api_url(&["me", "library", "all"], &[("limit", "200")])?;
-        let items: Vec<wire::LibraryItem> =
-            self.all_pages(token, url, PageLimit::default()).await?;
+        let url = api_url(&["me", "library", "all"], &[("limit", "200")])?;
+        let items: Vec<LibraryItem> = self.all_pages(token, url).await?;
         Ok(items
             .into_iter()
-            .filter_map(wire::LibraryItem::into_playlist)
+            .filter_map(|item| {
+                let mut playlist = if let Some(p) = item.playlist {
+                    p
+                } else {
+                    let mut sys = item.system_playlist?;
+                    sys.raw_kind = Some("system-playlist".into());
+                    sys
+                };
+                playlist.normalize();
+                playlist.tracks.retain(|t| !t.is_stub());
+                Some(playlist)
+            })
             .collect())
     }
 
@@ -457,9 +660,12 @@ impl SoundCloudClient {
                 .map(u64::to_string)
                 .collect::<Vec<_>>()
                 .join(",");
-            let url = self.api_url(&["tracks"], &[("ids", &joined)])?;
-            let batch: Vec<wire::WireTrack> = self.get_json(url, Some(token)).await?;
-            tracks.extend(batch.into_iter().map(Track::from));
+            let url = api_url(&["tracks"], &[("ids", &joined)])?;
+            let mut batch: Vec<Track> = self.get_json(url, Some(token)).await?;
+            for track in &mut batch {
+                track.normalize();
+            }
+            tracks.extend(batch);
         }
         Ok(tracks)
     }
@@ -473,12 +679,13 @@ impl SoundCloudClient {
         token: &OAuthToken,
         id: &PlaylistId,
     ) -> Result<Playlist, ApiError> {
-        let url = self.api_url(&["playlists", id.as_str()], &[("representation", "full")])?;
-        let raw: wire::WirePlaylist = self.get_json(url, Some(token)).await?;
-        let missing_ids: Vec<u64> = raw
+        let url = api_url(&["playlists", id.as_str()], &[("representation", "full")])?;
+        let mut playlist: Playlist = self.get_json(url, Some(token)).await?;
+        playlist.normalize();
+        let missing_ids: Vec<u64> = playlist
             .tracks
             .iter()
-            .filter_map(wire::WireTrack::missing_id)
+            .filter_map(Track::missing_id)
             .collect();
         let mut by_id = HashMap::new();
         if !missing_ids.is_empty() {
@@ -488,7 +695,17 @@ impl SoundCloudClient {
                 }
             }
         }
-        Ok(raw.into_hydrated_playlist(&by_id))
+        playlist.tracks = playlist
+            .tracks
+            .into_iter()
+            .filter_map(|track| {
+                track.missing_id().map_or_else(
+                    || (!track.is_stub()).then_some(track),
+                    |stub_id| by_id.get(&stub_id).cloned(),
+                )
+            })
+            .collect();
+        Ok(playlist)
     }
 
     /// Fetches all tracks uploaded by an artist.
@@ -500,12 +717,15 @@ impl SoundCloudClient {
         token: &OAuthToken,
         id: &UserId,
     ) -> Result<Vec<Track>, ApiError> {
-        let url = self.api_url(
+        let url = api_url(
             &["users", id.as_str(), "tracks"],
             &[("limit", "200"), ("representation", "")],
         )?;
-        let raw: Vec<wire::WireTrack> = self.all_pages(token, url, PageLimit::default()).await?;
-        Ok(raw.into_iter().map(Track::from).collect())
+        let mut tracks: Vec<Track> = self.all_pages(token, url).await?;
+        for track in &mut tracks {
+            track.normalize();
+        }
+        Ok(tracks)
     }
 
     /// Fetches all playlists and albums for an artist.
@@ -517,9 +737,13 @@ impl SoundCloudClient {
         token: &OAuthToken,
         id: &UserId,
     ) -> Result<Vec<Playlist>, ApiError> {
-        let url = self.api_url(&["users", id.as_str(), "playlists"], &[("limit", "200")])?;
-        let raw: Vec<wire::WirePlaylist> = self.all_pages(token, url, PageLimit::default()).await?;
-        Ok(raw.into_iter().map(Playlist::from).collect())
+        let url = api_url(&["users", id.as_str(), "playlists"], &[("limit", "200")])?;
+        let mut playlists: Vec<Playlist> = self.all_pages(token, url).await?;
+        for playlist in &mut playlists {
+            playlist.normalize();
+            playlist.tracks.retain(|t| !t.is_stub());
+        }
+        Ok(playlists)
     }
 
     /// Fetches an artist's stream or reposts feed.
@@ -533,22 +757,25 @@ impl SoundCloudClient {
         reposts_only: bool,
     ) -> Result<(Vec<Track>, Vec<Playlist>), ApiError> {
         let url = if reposts_only {
-            self.api_url(
+            api_url(
                 &["stream", "users", id.as_str(), "reposts"],
                 &[("limit", "200")],
             )?
         } else {
-            self.api_url(&["stream", "users", id.as_str()], &[("limit", "200")])?
+            api_url(&["stream", "users", id.as_str()], &[("limit", "200")])?
         };
-        let items: Vec<wire::FeedItem> = self.all_pages(token, url, PageLimit::default()).await?;
+        let items: Vec<FeedItem> = self.all_pages(token, url).await?;
         let mut tracks = Vec::new();
         let mut playlists = Vec::new();
         for item in items {
-            if let Some(track) = item.track {
-                tracks.push(track.into());
+            if let Some(mut track) = item.track {
+                track.normalize();
+                tracks.push(track);
             }
-            if let Some(playlist) = item.playlist {
-                playlists.push(playlist.into());
+            if let Some(mut playlist) = item.playlist {
+                playlist.normalize();
+                playlist.tracks.retain(|t| !t.is_stub());
+                playlists.push(playlist);
             }
         }
         Ok((tracks, playlists))
@@ -559,11 +786,15 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn history(&self, token: &OAuthToken) -> Result<Vec<Track>, ApiError> {
-        let url = self.api_url(&["me", "play-history", "tracks"], &[("limit", "200")])?;
-        let items: Vec<wire::FeedItem> = self.all_pages(token, url, PageLimit::default()).await?;
+        let url = api_url(&["me", "play-history", "tracks"], &[("limit", "200")])?;
+        let items: Vec<FeedItem> = self.all_pages(token, url).await?;
         Ok(items
             .into_iter()
-            .filter_map(|item| item.track.map(Track::from))
+            .filter_map(|item| {
+                let mut track = item.track?;
+                track.normalize();
+                Some(track)
+            })
             .collect())
     }
 
@@ -572,9 +803,12 @@ impl SoundCloudClient {
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
     pub async fn following(&self, token: &OAuthToken, id: &UserId) -> Result<Vec<User>, ApiError> {
-        let url = self.api_url(&["users", id.as_str(), "followings"], &[("limit", "200")])?;
-        let raw: Vec<wire::WireUser> = self.all_pages(token, url, PageLimit::default()).await?;
-        Ok(raw.into_iter().map(User::from).collect())
+        let url = api_url(&["users", id.as_str(), "followings"], &[("limit", "200")])?;
+        let mut users: Vec<User> = self.all_pages(token, url).await?;
+        for user in &mut users {
+            user.normalize();
+        }
+        Ok(users)
     }
 
     /// Returns an async stream yielding pages of favorited tracks. Dropping the
@@ -584,103 +818,26 @@ impl SoundCloudClient {
         token: OAuthToken,
         id: &UserId,
         limit: PageLimit,
-    ) -> std::pin::Pin<Box<dyn futures::Stream<Item = Result<Vec<Track>, ApiError>> + Send + '_>>
-    {
-        let first_url = self.api_url(
+    ) -> Pin<Box<dyn Stream<Item = Result<Vec<Track>, ApiError>> + Send + '_>> {
+        let first_url = api_url(
             &["users", id.as_str(), "track_likes"],
             &[("limit", "200"), ("linked_partitioning", "1")],
         );
-        let state = (first_url.map(Some), HashSet::new(), 0_usize, 0_usize);
-        Box::pin(futures::stream::unfold(
-            state,
-            move |(next_res, mut visited, mut pages_fetched, mut items_fetched)| {
-                let token = token.clone();
-                async move {
-                    let next_url = match next_res {
-                        Ok(Some(url)) => url,
-                        Ok(None) => return None,
-                        Err(err) => {
-                            return Some((
-                                Err(err),
-                                (Ok(None), visited, pages_fetched, items_fetched),
-                            ));
-                        }
-                    };
-                    if pages_fetched >= limit.max_pages || items_fetched >= limit.max_items {
-                        return None;
-                    }
-                    if !visited.insert(next_url.as_str().to_owned()) {
-                        return Some((
-                            Err(ApiError::ProtocolViolation("pagination loop detected")),
-                            (Ok(None), visited, pages_fetched, items_fetched),
-                        ));
-                    }
-                    let page: wire::Page<wire::FeedItem> =
-                        match self.get_json(next_url, Some(&token)).await {
-                            Ok(page) => page,
-                            Err(err) => {
-                                return Some((
-                                    Err(err),
-                                    (Ok(None), visited, pages_fetched, items_fetched),
-                                ));
-                            }
-                        };
-                    pages_fetched = pages_fetched.saturating_add(1);
-                    let next_href = page.next_href().map(ToOwned::to_owned);
-                    let mut tracks: Vec<Track> = page
-                        .items()
-                        .into_iter()
-                        .filter_map(|item| item.track.map(Track::from))
-                        .collect();
-                    let remaining = limit.max_items.saturating_sub(items_fetched);
-                    if tracks.len() > remaining {
-                        tracks.truncate(remaining);
-                    }
-                    items_fetched = items_fetched.saturating_add(tracks.len());
-                    let next =
-                        if pages_fetched >= limit.max_pages || items_fetched >= limit.max_items {
-                            Ok(None)
-                        } else if let Some(href) = next_href {
-                            match self.validate_api_url(&href) {
-                                Ok(url) if visited.contains(url.as_str()) => {
-                                    Err(ApiError::ProtocolViolation("pagination loop detected"))
-                                }
-                                Ok(url) => Ok(Some(url)),
-                                Err(err) => Err(err),
-                            }
-                        } else {
-                            Ok(None)
-                        };
-                    Some((Ok(tracks), (next, visited, pages_fetched, items_fetched)))
-                }
-            },
-        ))
-    }
-
-    /// Streams pages of favorited tracks to `on_page` until exhausted, capped by
-    /// `limit`, or stopped early when `on_page` returns `false`.
-    ///
-    /// # Errors
-    /// Returns [`ApiError`] on transport, authorization, protocol, or decoding failure.
-    pub async fn favorites_pages(
-        &self,
-        token: &OAuthToken,
-        id: &UserId,
-        limit: PageLimit,
-        mut on_page: impl FnMut(Vec<Track>) -> bool,
-    ) -> Result<(), ApiError> {
-        let url = self.api_url(
-            &["users", id.as_str(), "track_likes"],
-            &[("limit", "200"), ("linked_partitioning", "1")],
-        )?;
-        self.visit_pages(token, url, limit, |items: Vec<wire::FeedItem>| {
-            let tracks: Vec<Track> = items
-                .into_iter()
-                .filter_map(|item| item.track.map(Track::from))
-                .collect();
-            tracks.is_empty() || on_page(tracks)
-        })
-        .await
+        Box::pin(
+            self.paginate::<FeedItem>(token, first_url, limit)
+                .map(|res| {
+                    res.map(|items| {
+                        items
+                            .into_iter()
+                            .filter_map(|item| {
+                                let mut track = item.track?;
+                                track.normalize();
+                                Some(track)
+                            })
+                            .collect()
+                    })
+                }),
+        )
     }
 
     /// Fetches waveform amplitude samples for a track.
@@ -691,8 +848,7 @@ impl SoundCloudClient {
         let Some(raw_url) = &track.waveform_url else {
             return Ok(Vec::new());
         };
-        let url = validate_waveform_url(raw_url)?;
-        let waveform: wire::WireWaveform = self.get_json(url, None).await?;
+        let waveform: WaveformBody = self.get_json(validate_waveform_url(raw_url)?, None).await?;
         Ok(waveform.samples)
     }
 
@@ -706,19 +862,18 @@ impl SoundCloudClient {
         token: &OAuthToken,
         track_id: &TrackId,
     ) -> Result<Vec<Comment>, ApiError> {
-        let url = self.api_url(
+        let url = api_url(
             &["tracks", track_id.as_str(), "comments"],
             &[("filter_replies", "0"), ("threaded", "1")],
         )?;
-        let result: Result<wire::Page<wire::WireComment>, ApiError> =
-            self.get_json(url, Some(token)).await;
+        let result: Result<Page<Comment>, ApiError> = self.get_json(url, Some(token)).await;
         let page = match result {
             Ok(page) => page,
             Err(ApiError::Unauthorized | ApiError::Forbidden) => {
                 let Some(client_id) = self.current_client_id() else {
                     return Err(ApiError::Forbidden);
                 };
-                let fallback_url = self.api_url(
+                let fallback_url = api_url(
                     &["tracks", track_id.as_str(), "comments"],
                     &[
                         ("filter_replies", "0"),
@@ -730,7 +885,11 @@ impl SoundCloudClient {
             }
             Err(error) => return Err(error),
         };
-        Ok(page.items().into_iter().map(Comment::from).collect())
+        let mut comments = page.into_parts().0;
+        for comment in &mut comments {
+            comment.normalize();
+        }
+        Ok(comments)
     }
 
     /// Resolves a transcoding endpoint into a playable [`AudioStream`] URL.
@@ -744,14 +903,14 @@ impl SoundCloudClient {
         track: &Track,
         transcoding: &Transcoding,
     ) -> Result<AudioStream, ApiError> {
-        let mut url = self.validate_api_url(&transcoding.url)?;
+        let mut url = validate_api_url(&transcoding.url)?;
         if let Some(auth) = &track.authorization
             && !url.query_pairs().any(|(k, _)| k == "track_authorization")
         {
             url.query_pairs_mut()
                 .append_pair("track_authorization", auth);
         }
-        let resolved: wire::WireStreamUrl = self.get_json(url, Some(token)).await?;
+        let resolved: StreamUrlBody = self.get_json(url, Some(token)).await?;
         let media_url = validate_media_url(&resolved.url)?;
         Ok(AudioStream {
             url: media_url.into(),
@@ -769,12 +928,25 @@ impl SoundCloudClient {
         if urn.is_empty() {
             return Ok(());
         }
-        let url = self.api_url(&["me", "play-history"], &[])?;
-        let request = HttpRequest::post_json(url, serde_json::json!({ "track_urn": urn }))
-            .with_header(AUTHORIZATION, Self::auth_header(token)?)
-            .with_timeout(JSON_REQUEST_TIMEOUT);
-        let _ = self.send_request(request).await?;
-        Ok(())
+        let response = self
+            .send_raw(
+                Method::POST,
+                api_url(&["me", "play-history"], &[])?,
+                Some(Self::auth_header(token)?),
+                None,
+                Some(serde_json::json!({ "track_urn": urn })),
+                Some(JSON_REQUEST_TIMEOUT),
+            )
+            .await?;
+        let status = response.status().as_u16();
+        if (200..300).contains(&status) {
+            Ok(())
+        } else {
+            Err(map_status_error(
+                status,
+                parse_retry_after(response.headers()),
+            ))
+        }
     }
 }
 
@@ -795,312 +967,13 @@ pub fn stream_candidates(track: &Track) -> Result<Vec<&Transcoding>, ApiError> {
     Ok(candidates)
 }
 
-mod wire {
-    use super::{
-        Comment, HashMap, Playlist, PlaylistId, PlaylistKind, StreamProtocol, StreamQuality, Track,
-        TrackId, Transcoding, User, UserId,
-    };
-    use serde::Deserialize;
-
-    fn canonical_key(id: Option<u64>, urn: Option<&str>) -> String {
-        urn.map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| id.map(|value| value.to_string()))
-            .unwrap_or_default()
-    }
-
-    #[derive(Clone, Debug, Default, Deserialize)]
-    pub(super) struct WireUser {
-        pub(super) id: Option<u64>,
-        pub(super) urn: Option<String>,
-        #[serde(default)]
-        pub(super) username: String,
-        pub(super) avatar_url: Option<String>,
-        pub(super) followers_count: Option<u64>,
-        pub(super) followings_count: Option<u64>,
-        pub(super) track_count: Option<u64>,
-    }
-
-    impl From<WireUser> for User {
-        fn from(wire: WireUser) -> Self {
-            Self {
-                id: UserId::from(canonical_key(wire.id, wire.urn.as_deref())),
-                username: wire.username,
-                avatar_url: wire.avatar_url,
-                followers_count: wire.followers_count,
-                followings_count: wire.followings_count,
-                track_count: wire.track_count,
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    pub(super) struct WireFormat {
-        #[serde(default)]
-        pub(super) protocol: String,
-        #[serde(default)]
-        pub(super) mime_type: String,
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    pub(super) struct WireTranscoding {
-        pub(super) url: String,
-        pub(super) format: WireFormat,
-        #[serde(default)]
-        pub(super) quality: Option<String>,
-    }
-
-    impl TryFrom<WireTranscoding> for Transcoding {
-        type Error = ();
-
-        fn try_from(wire: WireTranscoding) -> Result<Self, Self::Error> {
-            let protocol = match wire.format.protocol.as_str() {
-                "progressive" => StreamProtocol::Progressive,
-                "hls" => StreamProtocol::Hls,
-                _ => return Err(()),
-            };
-            let quality = match wire.quality.as_deref() {
-                Some("hq") => StreamQuality::High,
-                _ => StreamQuality::Standard,
-            };
-            Ok(Self {
-                url: wire.url,
-                protocol,
-                mime_type: wire.format.mime_type,
-                quality,
-            })
-        }
-    }
-
-    #[derive(Clone, Debug, Default, Deserialize)]
-    pub(super) struct WireMedia {
-        #[serde(default)]
-        pub(super) transcodings: Vec<WireTranscoding>,
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    pub(super) struct WireTrack {
-        pub(super) id: Option<u64>,
-        pub(super) urn: Option<String>,
-        #[serde(default)]
-        pub(super) title: String,
-        #[serde(default)]
-        pub(super) user: WireUser,
-        pub(super) duration: Option<u64>,
-        pub(super) artwork_url: Option<String>,
-        pub(super) description: Option<String>,
-        pub(super) genre: Option<String>,
-        pub(super) playback_count: Option<u64>,
-        pub(super) likes_count: Option<u64>,
-        pub(super) reposts_count: Option<u64>,
-        pub(super) comment_count: Option<u64>,
-        pub(super) waveform_url: Option<String>,
-        pub(super) track_authorization: Option<String>,
-        pub(super) media: Option<WireMedia>,
-    }
-
-    impl WireTrack {
-        pub(super) fn missing_id(&self) -> Option<u64> {
-            (self.title.is_empty() && self.media.is_none())
-                .then_some(self.id)
-                .flatten()
-        }
-    }
-
-    impl From<WireTrack> for Track {
-        fn from(wire: WireTrack) -> Self {
-            let transcodings = wire.media.map_or_default(|m| {
-                m.transcodings
-                    .into_iter()
-                    .filter_map(|t| Transcoding::try_from(t).ok())
-                    .collect()
-            });
-            Self {
-                id: TrackId::from(canonical_key(wire.id, wire.urn.as_deref())),
-                numeric_id: wire.id,
-                urn: wire.urn.unwrap_or_default(),
-                title: wire.title,
-                user: wire.user.into(),
-                duration: wire.duration,
-                artwork_url: wire.artwork_url,
-                description: wire.description,
-                genre: wire.genre,
-                playback_count: wire.playback_count,
-                likes_count: wire.likes_count,
-                reposts_count: wire.reposts_count,
-                comment_count: wire.comment_count,
-                waveform_url: wire.waveform_url,
-                authorization: wire.track_authorization,
-                transcodings,
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    pub(super) struct WirePlaylist {
-        pub(super) id: Option<u64>,
-        pub(super) urn: Option<String>,
-        #[serde(default)]
-        pub(super) title: String,
-        pub(super) user: Option<WireUser>,
-        pub(super) artwork_url: Option<String>,
-        pub(super) calculated_artwork_url: Option<String>,
-        pub(super) track_count: Option<u64>,
-        pub(super) is_album: Option<bool>,
-        pub(super) kind: Option<String>,
-        #[serde(default)]
-        pub(super) tracks: Vec<WireTrack>,
-    }
-
-    impl WirePlaylist {
-        fn classify_kind(kind: Option<&str>, is_album: Option<bool>) -> PlaylistKind {
-            if kind == Some("system-playlist") {
-                PlaylistKind::SystemPlaylist
-            } else if is_album.unwrap_or(false) {
-                PlaylistKind::Album
-            } else {
-                PlaylistKind::Playlist
-            }
-        }
-
-        pub(super) fn into_hydrated_playlist(self, by_id: &HashMap<u64, Track>) -> Playlist {
-            let kind = Self::classify_kind(self.kind.as_deref(), self.is_album);
-            let tracks = self
-                .tracks
-                .into_iter()
-                .filter_map(|raw| {
-                    if let Some(id) = raw.missing_id() {
-                        by_id.get(&id).cloned()
-                    } else if raw.title.is_empty() && raw.media.is_none() {
-                        None
-                    } else {
-                        Some(raw.into())
-                    }
-                })
-                .collect();
-            Playlist {
-                id: PlaylistId::from(canonical_key(self.id, self.urn.as_deref())),
-                title: self.title,
-                user: self.user.map(User::from),
-                artwork_url: self.artwork_url,
-                calculated_artwork_url: self.calculated_artwork_url,
-                track_count: self.track_count,
-                kind,
-                tracks,
-            }
-        }
-    }
-
-    impl From<WirePlaylist> for Playlist {
-        fn from(wire: WirePlaylist) -> Self {
-            let kind = WirePlaylist::classify_kind(wire.kind.as_deref(), wire.is_album);
-            let tracks = wire
-                .tracks
-                .into_iter()
-                .filter(|t| !t.title.is_empty() || t.media.is_some())
-                .map(Track::from)
-                .collect();
-            Self {
-                id: PlaylistId::from(canonical_key(wire.id, wire.urn.as_deref())),
-                title: wire.title,
-                user: wire.user.map(User::from),
-                artwork_url: wire.artwork_url,
-                calculated_artwork_url: wire.calculated_artwork_url,
-                track_count: wire.track_count,
-                kind,
-                tracks,
-            }
-        }
-    }
-
-    #[derive(Clone, Debug, Deserialize)]
-    pub(super) struct WireComment {
-        pub(super) id: Option<u64>,
-        #[serde(default)]
-        pub(super) body: String,
-        pub(super) timestamp: Option<u64>,
-        #[serde(default)]
-        pub(super) user: WireUser,
-    }
-
-    impl From<WireComment> for Comment {
-        fn from(wire: WireComment) -> Self {
-            Self {
-                id: wire.id,
-                body: wire.body,
-                timestamp: wire.timestamp,
-                user: wire.user.into(),
-            }
-        }
-    }
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    pub(super) enum Page<T> {
-        Paginated {
-            collection: Vec<T>,
-            next_href: Option<String>,
-        },
-        Direct(Vec<T>),
-    }
-
-    impl<T> Page<T> {
-        pub(super) fn items(self) -> Vec<T> {
-            match self {
-                Self::Paginated { collection, .. } | Self::Direct(collection) => collection,
-            }
-        }
-
-        pub(super) fn next_href(&self) -> Option<&str> {
-            match self {
-                Self::Paginated { next_href, .. } => next_href.as_deref(),
-                Self::Direct(_) => None,
-            }
-        }
-    }
-
-    #[derive(Deserialize)]
-    pub(super) struct FeedItem {
-        pub(super) track: Option<WireTrack>,
-        pub(super) playlist: Option<WirePlaylist>,
-    }
-
-    #[derive(Deserialize)]
-    pub(super) struct LibraryItem {
-        pub(super) playlist: Option<WirePlaylist>,
-        pub(super) system_playlist: Option<WirePlaylist>,
-    }
-
-    impl LibraryItem {
-        pub(super) fn into_playlist(self) -> Option<Playlist> {
-            if let Some(playlist) = self.playlist {
-                return Some(playlist.into());
-            }
-            let mut system = self.system_playlist?;
-            system.kind = Some("system-playlist".into());
-            Some(system.into())
-        }
-    }
-
-    #[derive(Deserialize)]
-    pub(super) struct WireWaveform {
-        #[serde(default)]
-        pub(super) samples: Vec<u32>,
-    }
-
-    #[derive(Deserialize)]
-    pub(super) struct WireStreamUrl {
-        pub(super) url: String,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::soundcloud::{StreamProtocol, StreamQuality};
 
     #[test]
-    fn validates_media_and_waveform_hosts_strictly() {
+    fn validates_media_api_waveform_and_redirect_urls_strictly() {
         assert!(validate_media_url("https://cf-hls-media.sndcdn.com/seg.m4s").is_ok());
         assert!(
             validate_media_url("https://playback.media-streaming.soundcloud.cloud/a.mp3").is_ok()
@@ -1114,6 +987,9 @@ mod tests {
 
         assert!(validate_waveform_url("https://wave.sndcdn.com/abc.json").is_ok());
         assert!(validate_waveform_url("https://evil.example/abc.json").is_err());
+
+        assert!(validate_api_url("https://api-v2.soundcloud.com/tracks/1").is_ok());
+        assert!(validate_api_url("https://evil.example/tracks/1").is_err());
     }
 
     #[test]
@@ -1123,14 +999,7 @@ mod tests {
             numeric_id: Some(1),
             urn: String::new(),
             title: "Test".into(),
-            user: User {
-                id: UserId::from("1"),
-                username: "artist".into(),
-                avatar_url: None,
-                followers_count: None,
-                followings_count: None,
-                track_count: None,
-            },
+            user: User::default(),
             duration: None,
             artwork_url: None,
             description: None,

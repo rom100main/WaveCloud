@@ -7,7 +7,7 @@ use gpui_kit::{
     AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, point, px, rgb, size,
 };
-use soundcumulus::ui;
+use soundcumulus::{soundcloud::SoundCloudClient, ui};
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
@@ -88,9 +88,16 @@ fn main() {
                 }),
                 ..gpui_kit::component::TitleBar::window_options()
             };
+            let client = match SoundCloudClient::new() {
+                Ok(client) => client,
+                Err(error) => {
+                    eprintln!("Could not initialize SoundCumulus network client: {error}");
+                    return;
+                }
+            };
             if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("SoundCumulus");
-                let view = cx.new(|cx| ui::WorkspaceView::new(window, cx));
+                let view = cx.new(|cx| ui::WorkspaceView::new(client, window, cx));
                 view.update(cx, |view, cx| {
                     if !view.restore_saved_session(cx) {
                         view.start_login(window, cx);

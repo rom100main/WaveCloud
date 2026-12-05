@@ -37,7 +37,6 @@ pub async fn prepare_track_stream(
     token: &OAuthToken,
     track: &Track,
 ) -> Result<PreparedStream, PlayerError> {
-    let transport = client.transport();
     let mut last_error = PlayerError::Api(ApiError::NoPlayableStream);
     for candidate in soundcloud::stream_candidates(track)? {
         let stream = match client.resolve_transcoding(token, track, candidate).await {
@@ -50,7 +49,7 @@ pub async fn prepare_track_stream(
                 continue;
             }
         };
-        match prepare_stream(&transport, &stream).await {
+        match prepare_stream(client, &stream).await {
             Ok(prepared) => return Ok(prepared),
             Err(error) => {
                 if let PlayerError::Api(ref api_err) = error

@@ -10,13 +10,12 @@ use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt as _;
-use http::header::{HeaderValue, RANGE};
 use url::Url;
 
 use super::PlayerError;
 use super::m3u8::{ByteRange, MediaPlaylist, PlaylistDoc, parse_m3u8, select_best_variant};
 use crate::soundcloud::{
-    ApiError, AudioStream, ByteStream, HttpRequest, HttpResponse, HttpTransport, StreamProtocol,
+    ApiError, AudioStream, ByteStream, MediaResponse, SoundCloudClient, StreamProtocol,
     validate_media_url,
 };
 
@@ -264,7 +263,7 @@ pub struct HlsStreamHandle {
     playlist: Arc<MediaPlaylist>,
     init_bytes: Option<Bytes>,
     cache: Arc<Mutex<SegmentCache>>,
-    transport: Arc<dyn HttpTransport>,
+    client: SoundCloudClient,
     mime_type: String,
     active_queue: Mutex<Arc<ChunkQueue>>,
 }
@@ -290,7 +289,7 @@ impl HlsStreamHandle {
     }
 
     fn load_segment_blocking(
-        transport: &Arc<dyn HttpTransport>,
+        client: &SoundCloudClient,
         cache: &Arc<Mutex<SegmentCache>>,
         segment: &super::m3u8::MediaSegment,
         index: usize,
@@ -299,7 +298,7 @@ impl HlsStreamHandle {
             return Ok(hit);
         }
         let data = futures::executor::block_on(fetch_segment_with_retries(
-            transport,
+            client,
             &segment.url,
             segment.byte_range,
         ))?;
@@ -316,7 +315,7 @@ impl HlsStreamHandle {
     ) -> Result<(), PlayerError> {
         let playlist = Arc::clone(&self.playlist);
         let cache = Arc::clone(&self.cache);
-        let transport = Arc::clone(&self.transport);
+        let client = self.client.clone();
 
         std::thread::Builder::new()
             .name("soundcumulus-hls".into())
@@ -328,7 +327,7 @@ impl HlsStreamHandle {
                     let Some(segment) = playlist.segments.get(index) else {
                         break;
                     };
-                    match Self::load_segment_blocking(&transport, &cache, segment, index) {
+                    match Self::load_segment_blocking(&client, &cache, segment, index) {
                         Ok(bytes) => {
                             if !queue.push_blocking(bytes) {
                                 return;
@@ -369,7 +368,7 @@ impl HlsStreamHandle {
                 break;
             };
             let bytes =
-                Self::load_segment_blocking(&self.transport, &self.cache, segment, next_index)?;
+                Self::load_segment_blocking(&self.client, &self.cache, segment, next_index)?;
             prebuffered = prebuffered.saturating_add(bytes.len());
             let _ = queue.push_immediate(bytes);
             next_index = next_index.saturating_add(1);
@@ -481,14 +480,14 @@ struct ProgressiveShared {
     state: Mutex<ProgressiveState>,
     changed: Condvar,
     url: Url,
-    transport: Arc<dyn HttpTransport>,
+    client: SoundCloudClient,
     accept_ranges: bool,
 }
 
 impl ProgressiveShared {
     fn new(
         url: Url,
-        transport: Arc<dyn HttpTransport>,
+        client: SoundCloudClient,
         total_len: Option<u64>,
         accept_ranges: bool,
     ) -> Arc<Self> {
@@ -501,7 +500,7 @@ impl ProgressiveShared {
             }),
             changed: Condvar::new(),
             url,
-            transport,
+            client,
             accept_ranges,
         })
     }
@@ -596,7 +595,7 @@ impl ProgressiveReader {
             end_inclusive,
         };
         let bytes = futures::executor::block_on(fetch_url_bytes(
-            &self.shared.transport,
+            &self.shared.client,
             &self.shared.url,
             Some(range),
             Some(SEGMENT_FETCH_TIMEOUT),
@@ -785,53 +784,32 @@ fn build_decoder<R: Read + Seek + Send + Sync + 'static>(
         .map_err(|error| PlayerError::UnsupportedFormat(error.to_string()))
 }
 
-const fn map_http_status(status: u16, retry_after: Option<Duration>) -> ApiError {
-    match status {
-        401 => ApiError::Unauthorized,
-        403 => ApiError::Forbidden,
-        404 => ApiError::NotFound,
-        429 => ApiError::RateLimited { retry_after },
-        other => ApiError::HttpStatus(other),
-    }
-}
-
 async fn fetch_checked(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
     range: Option<ByteRange>,
     timeout: Option<Duration>,
-) -> Result<HttpResponse, PlayerError> {
-    let mut request = HttpRequest::get(url.clone());
-    if let Some(range) = range {
-        let value = HeaderValue::from_str(&range.to_range_header())
-            .map_err(|_| PlayerError::PlaylistParse("invalid Range header"))?;
-        request = request.with_header(RANGE, value);
-    }
-    if let Some(timeout) = timeout {
-        request = request.with_timeout(timeout);
-    }
-    let response = transport.send(request).await.map_err(ApiError::from)?;
-    if !(200..300).contains(&response.status) {
-        return Err(PlayerError::Api(map_http_status(
-            response.status,
-            response.retry_after,
-        )));
-    }
-    Ok(response)
+) -> Result<MediaResponse, PlayerError> {
+    let range_str = range.map(ByteRange::to_range_header);
+    client
+        .get_media(url, range_str.as_deref(), timeout)
+        .await
+        .map_err(PlayerError::Api)
 }
 
 async fn fetch_url_bytes(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
     range: Option<ByteRange>,
     timeout: Option<Duration>,
 ) -> Result<Bytes, PlayerError> {
-    let response = fetch_checked(transport, url, range, timeout).await?;
-    response
-        .body
-        .into_bytes()
-        .await
-        .map_err(|err| PlayerError::Api(err.into()))
+    let mut response = fetch_checked(client, url, range, timeout).await?;
+    let mut out = Vec::new();
+    while let Some(chunk) = response.body.next().await {
+        let bytes = chunk.map_err(PlayerError::Api)?;
+        out.extend_from_slice(&bytes);
+    }
+    Ok(Bytes::from(out))
 }
 
 const fn is_transient_segment_error(error: &PlayerError) -> bool {
@@ -847,13 +825,13 @@ const fn is_transient_segment_error(error: &PlayerError) -> bool {
 }
 
 async fn fetch_segment_with_retries(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
     range: Option<ByteRange>,
 ) -> Result<Bytes, PlayerError> {
     let mut attempt = 0_usize;
     loop {
-        match fetch_url_bytes(transport, url, range, Some(SEGMENT_FETCH_TIMEOUT)).await {
+        match fetch_url_bytes(client, url, range, Some(SEGMENT_FETCH_TIMEOUT)).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
                 let Some(&delay) = SEGMENT_RETRY_DELAYS.get(attempt) else {
@@ -876,32 +854,32 @@ async fn fetch_segment_with_retries(
 }
 
 async fn fetch_playlist_doc(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
 ) -> Result<PlaylistDoc, PlayerError> {
-    let response = fetch_checked(transport, url, None, Some(PLAYLIST_FETCH_TIMEOUT)).await?;
+    let mut response = fetch_checked(client, url, None, Some(PLAYLIST_FETCH_TIMEOUT)).await?;
     let final_url = response.final_url.clone();
-    let bytes = response
-        .body
-        .into_bytes()
-        .await
-        .map_err(|_| PlayerError::PlaylistParse("unreadable playlist"))?;
-    let body = String::from_utf8(bytes.to_vec())
-        .map_err(|_| PlayerError::PlaylistParse("non-utf8 playlist"))?;
+    let mut out = Vec::new();
+    while let Some(chunk) = response.body.next().await {
+        let bytes = chunk.map_err(|_| PlayerError::PlaylistParse("unreadable playlist"))?;
+        out.extend_from_slice(&bytes);
+    }
+    let body =
+        String::from_utf8(out).map_err(|_| PlayerError::PlaylistParse("non-utf8 playlist"))?;
     parse_m3u8(&final_url, &body)
 }
 
 async fn prepare_hls_stream(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
     mime_type: &str,
 ) -> Result<PreparedStream, PlayerError> {
-    let playlist = match fetch_playlist_doc(transport, url).await? {
+    let playlist = match fetch_playlist_doc(client, url).await? {
         PlaylistDoc::Media(media) => media,
         PlaylistDoc::Master(variants) => {
             let best = select_best_variant(&variants)
                 .ok_or(PlayerError::PlaylistParse("no playable variants"))?;
-            match fetch_playlist_doc(transport, &best.url).await? {
+            match fetch_playlist_doc(client, &best.url).await? {
                 PlaylistDoc::Media(media) => media,
                 PlaylistDoc::Master(_) => {
                     return Err(PlayerError::PlaylistParse("nested master playlist"));
@@ -914,13 +892,13 @@ async fn prepare_hls_stream(
     }
 
     let init_bytes = if let Some((ref map_url, map_range)) = playlist.init_map {
-        Some(fetch_segment_with_retries(transport, map_url, map_range).await?)
+        Some(fetch_segment_with_retries(client, map_url, map_range).await?)
     } else {
         None
     };
 
     let first_bytes = if let Some(first_seg) = playlist.segments.first() {
-        Some(fetch_segment_with_retries(transport, &first_seg.url, first_seg.byte_range).await?)
+        Some(fetch_segment_with_retries(client, &first_seg.url, first_seg.byte_range).await?)
     } else {
         None
     };
@@ -937,7 +915,7 @@ async fn prepare_hls_stream(
         playlist: Arc::new(playlist),
         init_bytes,
         cache,
-        transport: Arc::clone(transport),
+        client: client.clone(),
         mime_type: mime_type.to_owned(),
         active_queue: Mutex::new(placeholder_queue),
     };
@@ -954,20 +932,16 @@ async fn prepare_hls_stream(
 }
 
 async fn prepare_progressive_stream(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     url: &Url,
     mime_type: &str,
 ) -> Result<PreparedStream, PlayerError> {
-    let response = fetch_checked(transport, url, None, None).await?;
+    let response = fetch_checked(client, url, None, None).await?;
     let total_len = response.content_length;
     let accept_ranges = response.accept_ranges;
-    let shared = ProgressiveShared::new(
-        response.final_url,
-        Arc::clone(transport),
-        total_len,
-        accept_ranges,
-    );
-    let mut chunks: ByteStream = response.body.into_stream();
+    let shared =
+        ProgressiveShared::new(response.final_url, client.clone(), total_len, accept_ranges);
+    let mut chunks: ByteStream = response.body;
     let mut prebuffered = 0_usize;
     let mut eof = false;
 
@@ -979,7 +953,7 @@ async fn prepare_progressive_stream(
                     return Err(PlayerError::StreamInterrupted);
                 }
             }
-            Some(Err(err)) => return Err(PlayerError::Api(err.into())),
+            Some(Err(err)) => return Err(PlayerError::Api(err)),
             None => {
                 eof = true;
                 break;
@@ -1003,7 +977,7 @@ async fn prepare_progressive_stream(
                             return;
                         }
                         Some(Err(err)) => {
-                            worker.set_status(StreamState::Failed(PlayerError::Api(err.into())));
+                            worker.set_status(StreamState::Failed(PlayerError::Api(err)));
                             return;
                         }
                     }
@@ -1044,14 +1018,14 @@ async fn prepare_progressive_stream(
 /// Returns [`PlayerError`] if the stream URL is untrusted, playlist parsing
 /// fails, prebuffering fails, or the format cannot be decoded.
 pub async fn prepare_stream(
-    transport: &Arc<dyn HttpTransport>,
+    client: &SoundCloudClient,
     stream: &AudioStream,
 ) -> Result<PreparedStream, PlayerError> {
     let url = validate_media_url(&stream.url)?;
     if stream.protocol == StreamProtocol::Hls {
-        prepare_hls_stream(transport, &url, &stream.mime_type).await
+        prepare_hls_stream(client, &url, &stream.mime_type).await
     } else {
-        prepare_progressive_stream(transport, &url, &stream.mime_type).await
+        prepare_progressive_stream(client, &url, &stream.mime_type).await
     }
 }
 
