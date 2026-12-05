@@ -40,8 +40,7 @@ use self::catalog::{
 use self::navigation::NavigationSnapshot;
 use crate::audio::Player;
 use crate::auth::{
-    FileTokenStore, InMemoryTokenStore, LoginView, LoginWebEvent, TokenStore,
-    is_soundcloud_page_url,
+    LoginView, LoginWebEvent, clear_token, is_soundcloud_page_url, load_token, save_token,
 };
 use crate::soundcloud::{
     ApiError, Comment, FakeTransport, OAuthToken, Playlist, PlaylistId, SoundCloudClient, Track,
@@ -356,7 +355,6 @@ struct AuthState {
 /// authentication, and isolated child playback entities.
 pub struct WorkspaceView {
     client: SoundCloudClient,
-    token_store: Arc<dyn TokenStore>,
     auth: AuthState,
     browse: BrowseState,
     history: NavigationHistory<NavigationSnapshot>,
@@ -389,19 +387,12 @@ impl WorkspaceView {
             });
             SoundCloudClient::new(Arc::new(fallback))
         });
-        let token_store: Arc<dyn TokenStore> = if let Some(store) = FileTokenStore::default_store()
-        {
-            Arc::new(store)
-        } else {
-            Arc::new(InMemoryTokenStore::new())
-        };
-        Self::new_with_services(client, token_store, Player::new(), window, cx)
+        Self::new_with_services(client, Player::new(), window, cx)
     }
 
     #[must_use]
     pub fn new_with_services(
         client: SoundCloudClient,
-        token_store: Arc<dyn TokenStore>,
         player: Player,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -484,7 +475,6 @@ impl WorkspaceView {
 
         Self {
             client,
-            token_store,
             auth: AuthState::default(),
             browse: BrowseState::default(),
             history: NavigationHistory::default(),
@@ -665,11 +655,11 @@ impl WorkspaceView {
 
     // --- Authentication ---
 
-    /// Attempts to restore a previously saved session from [`TokenStore`]
-    /// without instantiating an embedded `WebView`. Returns `true` if a saved
-    /// token was found and connection started.
+    /// Attempts to restore a previously saved session without instantiating an
+    /// embedded `WebView`. Returns `true` if a saved token was found and
+    /// connection started.
     pub fn restore_saved_session(&mut self, cx: &mut Context<Self>) -> bool {
-        if let Ok(Some(token)) = self.token_store.load() {
+        if let Ok(Some(token)) = load_token() {
             self.connect(token, cx);
             true
         } else {
@@ -771,7 +761,7 @@ impl WorkspaceView {
                 this.browse.loading = false;
                 match result {
                     Ok((token, user, mut playlists)) => {
-                        let _ = this.token_store.save(&token);
+                        let _ = save_token(&token);
                         this.playback
                             .update(cx, |p, _| p.set_auth_token(Some(token.clone())));
                         this.auth.token = Some(token);
@@ -788,7 +778,7 @@ impl WorkspaceView {
                     }
                     Err(error) => {
                         if error.requires_reauth() {
-                            let _ = this.token_store.clear();
+                            let _ = clear_token();
                         }
                         this.browse.status = Some(error.to_string());
                     }
@@ -806,7 +796,7 @@ impl WorkspaceView {
         self.auth.user = None;
         self.auth.playlists = Arc::from([]);
         self.auth.generation.advance();
-        let _ = self.token_store.clear();
+        let _ = clear_token();
 
         self.browse = BrowseState::default();
         self.history.clear();

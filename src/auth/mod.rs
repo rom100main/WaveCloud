@@ -5,7 +5,7 @@ pub mod token_store;
 use std::fmt;
 
 pub use login::{LoginView, LoginWebEvent, is_allowed_navigation_url, is_soundcloud_page_url};
-pub use token_store::{FileTokenStore, InMemoryTokenStore, TokenStore};
+pub use token_store::{clear_token, load_token, save_token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoginError {
