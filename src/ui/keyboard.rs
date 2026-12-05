@@ -19,6 +19,11 @@ mod action_defs {
             TogglePlayback,
             MoveSelectionUp,
             MoveSelectionDown,
+            MoveSelectionHome,
+            MoveSelectionEnd,
+            PageSelectionUp,
+            PageSelectionDown,
+            DismissSelection,
             ActivateSelection,
             PlaySelection,
             PreviousTrack,
@@ -36,9 +41,10 @@ mod action_defs {
 }
 
 use action_defs::{
-    ActivateSelection, FocusContent, FocusQueue, FocusSearch, FocusSidebar, MoveSelectionDown,
-    MoveSelectionUp, NavigateBack, NavigateForward, NextTab, NextTrack, PlaySelection, PreviousTab,
-    PreviousTrack, TogglePlayback,
+    ActivateSelection, DismissSelection, FocusContent, FocusQueue, FocusSearch, FocusSidebar,
+    MoveSelectionDown, MoveSelectionEnd, MoveSelectionHome, MoveSelectionUp, NavigateBack,
+    NavigateForward, NextTab, NextTrack, PageSelectionDown, PageSelectionUp, PlaySelection,
+    PreviousTab, PreviousTrack, TogglePlayback,
 };
 
 pub(super) const SIDEBAR_NAV: &[(&str, Page)] = &[
@@ -177,6 +183,40 @@ impl KeyboardNavigation {
         }
     }
 
+    pub fn move_by_page(
+        &mut self,
+        down: bool,
+        page_size: usize,
+        counts: RegionCounts,
+        is_track_page: bool,
+    ) -> Option<usize> {
+        self.visible = true;
+        let step = |cursor: Option<usize>, len: usize| {
+            let last = len.checked_sub(1)?;
+            Some(match cursor {
+                Some(ix) if down => ix.saturating_add(page_size).min(last),
+                Some(ix) => ix.saturating_sub(page_size).min(last),
+                None if down => 0,
+                None => last,
+            })
+        };
+        match self.region {
+            KeyboardRegion::Content if !is_track_page => {
+                self.content_cursor = step(self.content_cursor, counts.content);
+                self.content_cursor
+            }
+            KeyboardRegion::Sidebar => {
+                self.sidebar_cursor = step(self.sidebar_cursor, counts.sidebar);
+                self.sidebar_cursor
+            }
+            KeyboardRegion::Queue => {
+                self.queue_cursor = step(self.queue_cursor, counts.queue);
+                self.queue_cursor
+            }
+            KeyboardRegion::Content => None,
+        }
+    }
+
     pub fn move_to_edge(
         &mut self,
         end: bool,
@@ -224,6 +264,12 @@ pub(super) fn shortcut_bindings() -> Vec<KeyBinding> {
         KeyBinding::new("space", TogglePlayback, list),
         KeyBinding::new("up", MoveSelectionUp, list),
         KeyBinding::new("down", MoveSelectionDown, list),
+        KeyBinding::new("home", MoveSelectionHome, nav_list),
+        KeyBinding::new("end", MoveSelectionEnd, nav_list),
+        KeyBinding::new("pageup", PageSelectionUp, nav_list),
+        KeyBinding::new("pagedown", PageSelectionDown, nav_list),
+        KeyBinding::new("escape", DismissSelection, app),
+        KeyBinding::new("escape", DismissSelection, search),
         KeyBinding::new("enter", ActivateSelection, nav_list),
         KeyBinding::new("left", PreviousTab, nav_list),
         KeyBinding::new("right", NextTab, nav_list),
@@ -278,6 +324,23 @@ impl WorkspaceView {
         }))
         .on_action(cx.listener(|this, _: &MoveSelectionDown, window, cx| {
             this.move_keyboard_selection(true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveSelectionHome, window, cx| {
+            this.move_keyboard_edge(false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &MoveSelectionEnd, window, cx| {
+            this.move_keyboard_edge(true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PageSelectionUp, window, cx| {
+            this.move_keyboard_page(false, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PageSelectionDown, window, cx| {
+            this.move_keyboard_page(true, window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &DismissSelection, window, cx| {
+            this.hide_keyboard_selection();
+            this.keyboard_focus.focus(window, cx);
+            cx.notify();
         }))
         .on_action(cx.listener(|this, _: &ActivateSelection, window, cx| {
             this.activate_keyboard_selection(false, window, cx);
@@ -376,11 +439,7 @@ impl WorkspaceView {
         self.keyboard.hide();
     }
 
-    fn move_keyboard_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
-        self.invalidate_content_selection();
-        let counts = self.region_counts(cx);
-        let is_track_page = matches!(self.browse.page, Page::Track(_));
-        let cursor = self.keyboard.move_vertical(down, counts, is_track_page);
+    fn reveal_active_cursor(&self, cursor: Option<usize>, is_track_page: bool) {
         match self.keyboard.region() {
             KeyboardRegion::Content if !is_track_page => {
                 if let Some(index) = cursor {
@@ -404,6 +463,39 @@ impl WorkspaceView {
             }
             KeyboardRegion::Content => {}
         }
+    }
+
+    fn move_keyboard_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_content_selection();
+        let counts = self.region_counts(cx);
+        let is_track_page = matches!(self.browse.page, Page::Track(_));
+        let cursor = self.keyboard.move_vertical(down, counts, is_track_page);
+        self.reveal_active_cursor(cursor, is_track_page);
+        self.invalidate_content_selection();
+        self.keyboard_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_keyboard_edge(&mut self, end: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.invalidate_content_selection();
+        let counts = self.region_counts(cx);
+        let is_track_page = matches!(self.browse.page, Page::Track(_));
+        let cursor = self.keyboard.move_to_edge(end, counts, is_track_page);
+        self.reveal_active_cursor(cursor, is_track_page);
+        self.invalidate_content_selection();
+        self.keyboard_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn move_keyboard_page(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        const PAGE_STEP: usize = 8;
+        self.invalidate_content_selection();
+        let counts = self.region_counts(cx);
+        let is_track_page = matches!(self.browse.page, Page::Track(_));
+        let cursor = self
+            .keyboard
+            .move_by_page(down, PAGE_STEP, counts, is_track_page);
+        self.reveal_active_cursor(cursor, is_track_page);
         self.invalidate_content_selection();
         self.keyboard_focus.focus(window, cx);
         cx.notify();

@@ -24,10 +24,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
-use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::component::{
+    Theme, WindowExt as _,
+    input::{InputEvent, InputState},
+    notification::Notification,
+};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, FocusHandle, ListAlignment, ListOffset, ListState,
-    Pixels, Subscription, Task, UniformListScrollHandle, Window, px,
+    Pixels, Subscription, Task, UniformListScrollHandle, Window, rems,
 };
 
 use self::catalog::{
@@ -80,17 +84,6 @@ impl LibraryTab {
         Self::History,
     ];
 
-    pub(super) const fn id(self) -> &'static str {
-        match self {
-            Self::Favorites => "favorites",
-            Self::Playlists => "playlists",
-            Self::Albums => "albums",
-            Self::Stations => "stations",
-            Self::Following => "following",
-            Self::History => "history",
-        }
-    }
-
     pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Favorites => "Favorites",
@@ -117,14 +110,6 @@ pub(super) enum SearchTab {
 
 impl SearchTab {
     pub(super) const ALL: &[Self] = &[Self::Tracks, Self::Artists, Self::Playlists];
-
-    pub(super) const fn id(self) -> &'static str {
-        match self {
-            Self::Tracks => "tracks",
-            Self::Artists => "artists",
-            Self::Playlists => "playlists",
-        }
-    }
 
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -159,17 +144,6 @@ impl ArtistTab {
         Self::Playlists,
         Self::Reposts,
     ];
-
-    pub(super) const fn id(self) -> &'static str {
-        match self {
-            Self::All => "all",
-            Self::PopularTracks => "popular-tracks",
-            Self::Tracks => "tracks",
-            Self::Albums => "albums",
-            Self::Playlists => "playlists",
-            Self::Reposts => "reposts",
-        }
-    }
 
     pub(super) const fn label(self) -> &'static str {
         match self {
@@ -465,28 +439,36 @@ impl WorkspaceView {
 
         // Subscribe ONLY to discrete playback events — 10 Hz PositionTick is
         // handled exclusively by PlayerBarView and DetailWaveformView!
-        let playback_sub = cx.subscribe(&playback, |this, playback, event, cx| match event {
-            PlaybackEvent::TrackChanged => {
-                if let Some(selected) = playback.read(cx).selected().cloned()
-                    && matches!(this.browse.page, Page::Track(_))
-                    && this
-                        .browse
-                        .page
-                        .viewed_track()
-                        .is_some_and(|viewed| viewed.id != selected.id)
-                {
-                    // Keep Track detail in sync when advancing while viewing current track.
+        let playback_sub = cx.subscribe_in(
+            &playback,
+            window,
+            |this, playback, event, window, cx| match event {
+                PlaybackEvent::TrackChanged => {
+                    if let Some(selected) = playback.read(cx).selected().cloned()
+                        && matches!(this.browse.page, Page::Track(_))
+                        && this
+                            .browse
+                            .page
+                            .viewed_track()
+                            .is_some_and(|viewed| viewed.id != selected.id)
+                    {
+                        // Keep Track detail in sync when advancing while viewing current track.
+                    }
+                    cx.notify();
                 }
-                cx.notify();
-            }
-            PlaybackEvent::StateChanged | PlaybackEvent::QueueChanged => {
-                cx.notify();
-            }
-            PlaybackEvent::Error(error) => {
-                this.browse.status = Some(error.to_string());
-                cx.notify();
-            }
-            PlaybackEvent::PositionTick => {}
+                PlaybackEvent::StateChanged | PlaybackEvent::QueueChanged => {
+                    cx.notify();
+                }
+                PlaybackEvent::Error(error) => {
+                    window.push_notification(Notification::error(error.to_string()), cx);
+                    cx.notify();
+                }
+                PlaybackEvent::PositionTick => {}
+            },
+        );
+
+        let theme_sub = cx.observe_global::<Theme>(|_, cx| {
+            cx.notify();
         });
 
         let player_bar_sub = cx.subscribe(&player_bar, |this, _, event, cx| match event {
@@ -514,12 +496,17 @@ impl WorkspaceView {
             keyboard_focus,
             sidebar_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
-            content_scroll: ListState::new(1, ListAlignment::Top, px(300.)),
+            content_scroll: ListState::new(
+                1,
+                ListAlignment::Top,
+                rems(18.75).to_pixels(window.rem_size()),
+            ),
             search_input,
             _subscriptions: vec![
                 search_sub,
                 focus_lost_sub,
                 playback_sub,
+                theme_sub,
                 player_bar_sub,
                 detail_sub,
             ],

@@ -1,11 +1,20 @@
 //! Main scrollable content area rendering Home, Feed, Search, Library,
-//! Playlist, Artist, and Track Detail views.
-use gpui_kit::base::{Selectable, StyledExt};
-use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, v_flex};
+//! Playlist, Artist, and Track Detail views with semantic `gpui-kit` widgets.
+use gpui_kit::base::StyledExt;
+use gpui_kit::component::{
+    ActiveTheme,
+    alert::Alert,
+    button::{Button, ButtonVariants},
+    empty::{Empty, EmptyDescription, EmptyHeader, EmptyTitle},
+    h_flex,
+    scroll::Scrollbar,
+    spinner::Spinner,
+    tab::{Tab, TabBar},
+    v_flex,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, Context, Div, IntoElement, ParentElement, SharedString, Styled, Window, div, list,
-    px,
+    AnyElement, Context, Div, IntoElement, ParentElement, Styled, Window, div, list, rems,
 };
 
 use super::buttons::{count, muted_left_button, playback_artwork, user_avatar};
@@ -16,35 +25,22 @@ use super::{ArtistTab, CommentSurface, LibraryTab, Page, SearchTab, WorkspaceVie
 use crate::soundcloud::{Track, User};
 
 trait TabItem: Copy + PartialEq + 'static {
-    fn id(self) -> &'static str;
     fn label(self) -> &'static str;
 }
 
 impl TabItem for LibraryTab {
-    fn id(self) -> &'static str {
-        Self::id(self)
-    }
-
     fn label(self) -> &'static str {
         Self::label(self)
     }
 }
 
 impl TabItem for SearchTab {
-    fn id(self) -> &'static str {
-        Self::id(self)
-    }
-
     fn label(self) -> &'static str {
         Self::label(self)
     }
 }
 
 impl TabItem for ArtistTab {
-    fn id(self) -> &'static str {
-        Self::id(self)
-    }
-
     fn label(self) -> &'static str {
         Self::label(self)
     }
@@ -52,14 +48,20 @@ impl TabItem for ArtistTab {
 
 impl WorkspaceView {
     pub(super) fn content(&self, cx: &Context<Self>) -> AnyElement {
-        list(
-            self.content_scroll.clone(),
-            cx.processor(|this, index, window, cx| this.content_item(index, window, cx)),
-        )
-        .flex_1()
-        .min_w_0()
-        .h_full()
-        .into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .child(
+                list(
+                    self.content_scroll.clone(),
+                    cx.processor(|this, index, window, cx| this.content_item(index, window, cx)),
+                )
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(&self.content_scroll))
+            .into_any_element()
     }
 
     fn content_item(&self, index: usize, _window: &Window, cx: &Context<Self>) -> AnyElement {
@@ -108,26 +110,29 @@ impl WorkspaceView {
     }
 
     fn tab_bar<T: TabItem>(
-        prefix: &'static str,
-        tabs: &[T],
+        id: &'static str,
+        tabs: &'static [T],
         active: T,
         bordered: bool,
         on_select: fn(&mut Self, T, &mut Context<Self>),
         cx: &Context<Self>,
     ) -> Div {
-        let mut bar = div().flex().gap_2().when(bordered, |bar| {
-            bar.border_b_1().border_color(cx.theme().border).pb_3()
-        });
-        for &tab in tabs {
-            bar = bar.child(
-                Button::new(SharedString::from(format!("{prefix}-{}", tab.id())))
-                    .ghost()
-                    .label(tab.label())
-                    .selected(active == tab)
-                    .on_click(cx.listener(move |this, _, _, cx| on_select(this, tab, cx))),
-            );
-        }
-        bar
+        let selected_index = tabs.iter().position(|&tab| tab == active).unwrap_or(0);
+        div()
+            .when(bordered, |wrapper| {
+                wrapper.border_b_1().border_color(cx.theme().border)
+            })
+            .child(
+                TabBar::new(id)
+                    .underline()
+                    .selected_index(selected_index)
+                    .children(tabs.iter().map(|tab| Tab::new().label(tab.label())))
+                    .on_click(cx.listener(move |this, &index, _, cx| {
+                        if let Some(&tab) = tabs.get(index) {
+                            on_select(this, tab, cx);
+                        }
+                    })),
+            )
     }
 
     fn home_header(&self, mut content: Div, cx: &Context<Self>) -> Div {
@@ -172,7 +177,7 @@ impl WorkspaceView {
                         .font_semibold()
                         .child("Sign in to SoundCloud"),
                 )
-                .child(div().w_full().h(px(560.)).child(login.view()))
+                .child(div().w_full().h(rems(35.)).child(login.view()))
                 .child(
                     Button::new("cancel-login")
                         .ghost()
@@ -201,6 +206,7 @@ impl WorkspaceView {
                 .child(
                     Button::new("connect")
                         .primary()
+                        .loading(self.browse.loading)
                         .label(if self.browse.loading {
                             "Connecting…"
                         } else {
@@ -215,7 +221,7 @@ impl WorkspaceView {
 
     fn search_header(&self, content: Div, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
-            "search-tab",
+            "search-tabs",
             SearchTab::ALL,
             self.browse.search_tab,
             false,
@@ -241,7 +247,7 @@ impl WorkspaceView {
 
     fn library_header(&self, content: Div, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
-            "library-tab",
+            "library-tabs",
             LibraryTab::ALL,
             self.browse.library_tab,
             true,
@@ -255,7 +261,7 @@ impl WorkspaceView {
 
     fn artist_header(&self, content: Div, user: &User, cx: &Context<Self>) -> Div {
         let tabs = Self::tab_bar(
-            "artist-tab",
+            "artist-tabs",
             ArtistTab::ALL,
             self.browse.artist_tab,
             true,
@@ -273,7 +279,11 @@ impl WorkspaceView {
                     .flex()
                     .items_start()
                     .gap_5()
-                    .child(user_avatar(user.avatar_url.as_deref(), px(96.), cx))
+                    .child(user_avatar(
+                        user.avatar_url.as_deref(),
+                        &user.username,
+                        rems(6.),
+                    ))
                     .child(
                         v_flex()
                             .flex_1()
@@ -303,7 +313,7 @@ impl WorkspaceView {
                 .as_deref()
                 .or(track.user.avatar_url.as_deref()),
             &track.title,
-            px(160.),
+            rems(10.),
             active,
             cx,
         )
@@ -361,13 +371,26 @@ impl WorkspaceView {
         }
         content = content.child(div().pt_4().text_xl().font_semibold().child("Comments"));
         if self.browse.viewed_comments.is_empty() {
-            content = content.child(div().text_color(cx.theme().muted_foreground).child(
-                if self.browse.view_loading {
-                    "Loading comments…"
-                } else {
-                    "No comments to show"
-                },
-            ));
+            if self.browse.view_loading {
+                content = content.child(
+                    h_flex()
+                        .gap_2()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Spinner::new())
+                        .child("Loading comments…"),
+                );
+            } else {
+                content = content.child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("No comments yet"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("Comments for this track will appear here."),
+                            ),
+                    ),
+                );
+            }
         }
         content
     }
@@ -375,13 +398,7 @@ impl WorkspaceView {
     fn content_header(&self, cx: &Context<Self>) -> AnyElement {
         let mut content = v_flex().w_full().px_8().pt_8().pb_5().gap_5();
         if let Some(status) = &self.browse.status {
-            content = content.child(
-                div()
-                    .p_3()
-                    .rounded_md()
-                    .bg(cx.theme().muted)
-                    .child(status.clone()),
-            );
+            content = content.child(Alert::error("page-status", status.clone()));
         }
         content = match &self.browse.page {
             Page::Home => self.home_header(content, cx),
@@ -410,13 +427,26 @@ impl WorkspaceView {
                 Page::Feed | Page::Search | Page::Library | Page::Playlist(_) | Page::Artist(_)
             ) || (self.browse.page == Page::Home && self.auth.user.is_some()))
         {
-            content = content.child(div().text_color(cx.theme().muted_foreground).child(
-                if self.browse.loading {
-                    "Loading…"
-                } else {
-                    "Nothing here yet"
-                },
-            ));
+            if self.browse.loading {
+                content = content.child(
+                    h_flex()
+                        .gap_2()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(Spinner::new())
+                        .child("Loading…"),
+                );
+            } else {
+                content = content.child(
+                    Empty::new().header(
+                        EmptyHeader::new()
+                            .title(EmptyTitle::new().child("Nothing here yet"))
+                            .description(
+                                EmptyDescription::new()
+                                    .child("Try another tab or search for a track."),
+                            ),
+                    ),
+                );
+            }
         }
         content.into_any_element()
     }

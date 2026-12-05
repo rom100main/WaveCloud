@@ -2,10 +2,18 @@
 //! [`WorkspaceView`].
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable, StyledExt};
-use gpui_kit::component::{ActiveTheme, TitleBar, button::Button, h_flex, input::Input, v_flex};
+use gpui_kit::component::{
+    ActiveTheme, TitleBar,
+    button::Button,
+    empty::{Empty, EmptyDescription, EmptyHeader},
+    h_flex,
+    input::Input,
+    scroll::Scrollbar,
+    v_flex,
+};
 use gpui_kit::{
     AnyElement, Context, Focusable, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Render, SharedString, Stateful, Styled, Window, div, px, uniform_list,
+    Render, SharedString, Stateful, Styled, Window, div, px, rems, uniform_list,
 };
 
 use super::buttons::{icon_button, keyboard_left_button, user_avatar};
@@ -63,40 +71,48 @@ impl WorkspaceView {
         }
         if !self.auth.playlists.is_empty() {
             side = side.child(
-                uniform_list(
-                    "sidebar-playlists",
-                    self.auth.playlists.len(),
-                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                        range
-                            .filter_map(|ix| {
-                                let playlist = this.auth.playlists.get(ix)?.clone();
-                                let focused = this.keyboard.is_focused(
-                                    KeyboardRegion::Sidebar,
-                                    ix.saturating_add(SIDEBAR_NAV.len()),
-                                );
-                                Some(
-                                    div().pb_2().child(
-                                        keyboard_left_button(
-                                            SharedString::from(format!("playlist-{}", playlist.id)),
-                                            playlist.title.clone(),
-                                            focused,
-                                            cx,
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(
+                        uniform_list(
+                            "sidebar-playlists",
+                            self.auth.playlists.len(),
+                            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                                range
+                                    .filter_map(|ix| {
+                                        let playlist = this.auth.playlists.get(ix)?.clone();
+                                        let focused = this.keyboard.is_focused(
+                                            KeyboardRegion::Sidebar,
+                                            ix.saturating_add(SIDEBAR_NAV.len()),
+                                        );
+                                        Some(
+                                            div().pb_2().child(
+                                                keyboard_left_button(
+                                                    SharedString::from(format!(
+                                                        "playlist-{}",
+                                                        playlist.id
+                                                    )),
+                                                    playlist.title.clone(),
+                                                    focused,
+                                                    cx,
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.keyboard
+                                                        .set_region(KeyboardRegion::Content);
+                                                    this.open_playlist(playlist.clone(), cx);
+                                                })),
+                                            ),
                                         )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.keyboard.set_region(KeyboardRegion::Content);
-                                                this.open_playlist(playlist.clone(), cx);
-                                            }),
-                                        ),
-                                    ),
-                                )
-                            })
-                            .collect::<Vec<_>>()
-                    }),
-                )
-                .track_scroll(&self.sidebar_scroll)
-                .flex_1()
-                .min_h_0(),
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .track_scroll(&self.sidebar_scroll)
+                        .size_full(),
+                    )
+                    .child(Scrollbar::vertical(&self.sidebar_scroll)),
             );
         }
         side
@@ -105,52 +121,61 @@ impl WorkspaceView {
     fn render_queue(&self, cx: &Context<Self>) -> AnyElement {
         let queue_len = self.playback.read(cx).queue().len();
         if queue_len == 0 {
-            return div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child("Your queue is empty")
+            return Empty::new()
+                .p_2()
+                .header(
+                    EmptyHeader::new()
+                        .description(EmptyDescription::new().child("Your queue is empty.")),
+                )
                 .into_any_element();
         }
-        uniform_list(
-            "queue",
-            queue_len,
-            cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
-                let playback = this.playback.read(cx);
-                let queue_index = playback.queue_index();
-                let slice: Vec<_> = range
-                    .filter_map(|index| {
-                        let entry = playback.queue().get(index)?;
-                        Some((index, entry.id, entry.track.title.clone()))
-                    })
-                    .collect();
-                slice
-                    .into_iter()
-                    .map(|(index, entry_id, title)| {
-                        let focused = this.keyboard.is_focused(KeyboardRegion::Queue, index);
-                        div().pb_1().child(
-                            keyboard_left_button(
-                                SharedString::from(format!("queue-entry-{}", entry_id.0)),
-                                title,
-                                focused,
-                                cx,
-                            )
-                            .selected(index == queue_index || focused)
-                            .on_click(cx.listener(
-                                move |this, _, _, cx| {
-                                    this.playback.update(cx, |playback, cx| {
-                                        playback.select_queue_entry(index, false, cx);
-                                    });
-                                },
-                            )),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            }),
-        )
-        .track_scroll(&self.queue_scroll)
-        .flex_1()
-        .min_h_0()
-        .into_any_element()
+        div()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+                uniform_list(
+                    "queue",
+                    queue_len,
+                    cx.processor(|this, range: std::ops::Range<usize>, _, cx| {
+                        let playback = this.playback.read(cx);
+                        let queue_index = playback.queue_index();
+                        let slice: Vec<_> = range
+                            .filter_map(|index| {
+                                let entry = playback.queue().get(index)?;
+                                Some((index, entry.id, entry.track.title.clone()))
+                            })
+                            .collect();
+                        slice
+                            .into_iter()
+                            .map(|(index, entry_id, title)| {
+                                let focused =
+                                    this.keyboard.is_focused(KeyboardRegion::Queue, index);
+                                div().pb_1().child(
+                                    keyboard_left_button(
+                                        SharedString::from(format!("queue-entry-{}", entry_id.0)),
+                                        title,
+                                        focused,
+                                        cx,
+                                    )
+                                    .selected(index == queue_index || focused)
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            this.playback.update(cx, |playback, cx| {
+                                                playback.select_queue_entry(index, false, cx);
+                                            });
+                                        },
+                                    )),
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .track_scroll(&self.queue_scroll)
+                .size_full(),
+            )
+            .child(Scrollbar::vertical(&self.queue_scroll))
+            .into_any_element()
     }
 
     fn account_controls(&self, cx: &Context<Self>) -> AnyElement {
@@ -162,7 +187,11 @@ impl WorkspaceView {
             .gap_2();
         if let Some(user) = &self.auth.user {
             account = account
-                .child(user_avatar(user.avatar_url.as_deref(), px(32.), cx))
+                .child(user_avatar(
+                    user.avatar_url.as_deref(),
+                    &user.username,
+                    rems(2.),
+                ))
                 .child(
                     div()
                         .flex_1()

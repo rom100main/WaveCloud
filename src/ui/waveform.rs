@@ -1,4 +1,4 @@
-//! Cached waveform bars, comment timeline engine, and isolated
+//! Cached `canvas` waveform painter, comment timeline engine, and isolated
 //! `DetailWaveformView` entity for track detail pages.
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,9 +16,10 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    Animation, AnimationExt, AnyElement, App, AppContext as _, Context, Entity, EventEmitter,
-    FocusHandle, InteractiveElement, IntoElement, ParentElement, Render, SharedString, Styled,
-    Subscription, Window, deferred, div, px, relative,
+    Animation, AnimationExt, AnyElement, App, AppContext as _, Bounds, Context, Entity,
+    EventEmitter, FocusHandle, InteractiveElement, IntoElement, ParentElement, Rems, Render,
+    SharedString, Styled, Subscription, Window, canvas, deferred, div, fill, point, px, relative,
+    rems, size,
 };
 
 use super::CommentSurface;
@@ -238,7 +239,11 @@ pub(super) fn render_comment_row<V: 'static>(
                 .size_12()
                 .flex_shrink_0()
                 .accessibility_label(format!("Open {}", avatar_author.username))
-                .child(user_avatar(comment.user.avatar_url.as_deref(), px(40.), cx))
+                .child(user_avatar(
+                    comment.user.avatar_url.as_deref(),
+                    &comment.user.username,
+                    rems(2.5),
+                ))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     on_artist_avatar(this, avatar_author.clone(), cx);
                 })),
@@ -252,45 +257,76 @@ pub(super) fn render_comment_row<V: 'static>(
         )
 }
 
-pub(super) fn render_waveform_bars(
+/// Paints the cached waveform bars and comment markers in a single GPUI
+/// `canvas` element scaling cleanly with any rem zoom level.
+pub(super) fn render_waveform_canvas(
     waveform: &CachedWaveform,
-    height: f32,
+    height: Rems,
     progress: f64,
     cx: &App,
 ) -> AnyElement {
-    let count = waveform.bars.len();
-    let count_f64 = count.max(1).approx_as::<f64>().unwrap_or_inf();
-    let mut bars = h_flex().w_full().h(px(height)).gap_0p5().overflow_hidden();
-    for (bar, &normalized) in waveform.bars.iter().enumerate() {
-        let fraction = bar.approx_as::<f64>().unwrap_or_inf() / count_f64;
-        let size = (normalized * height).max(2.);
-        let color = if fraction <= progress {
-            cx.theme().primary
-        } else {
-            cx.theme().muted_foreground.opacity(0.45)
-        };
-        let has_marker = waveform.markers.get(bar).copied().unwrap_or(false);
-        bars = bars.child(div().relative().flex_1().h(px(size)).bg(color).when(
-            has_marker,
-            |bar| {
-                bar.child(
-                    div()
-                        .absolute()
-                        .top(relative(0.5))
-                        .w_full()
-                        .h_0p5()
-                        .bg(cx.theme().foreground),
-                )
-            },
-        ));
-    }
-    bars.into_any_element()
+    let bars = Arc::clone(&waveform.bars);
+    let markers = Arc::clone(&waveform.markers);
+    let played_color = cx.theme().primary;
+    let unplayed_color = cx.theme().muted_foreground.opacity(0.45);
+    let marker_color = cx.theme().foreground;
+    canvas(
+        |_, _, _| (),
+        move |bounds, (), window, _| {
+            let count = bars.len();
+            if count == 0 {
+                return;
+            }
+            let width_f = f32::from(bounds.size.width);
+            let height_f = f32::from(bounds.size.height);
+            if width_f <= 0. || height_f <= 0. {
+                return;
+            }
+            let count_f = count.approx_as::<f32>().unwrap_or_inf();
+            let gap = (width_f * 0.004).clamp(1., 3.);
+            let step = width_f / count_f;
+            let bar_width = (step - gap).max(1.);
+            let min_bar = (height_f * 0.04).max(2.);
+            let marker_h = (height_f * 0.04).clamp(2., 3.);
+            let origin_x = f32::from(bounds.origin.x);
+            let origin_y = f32::from(bounds.origin.y);
+            for (ix, &normalized) in bars.iter().enumerate() {
+                let ix_f = ix.approx_as::<f32>().unwrap_or_inf();
+                let fraction = f64::from(ix_f) / f64::from(count_f);
+                let bar_h = (normalized * height_f).max(min_bar);
+                let x = ix_f.mul_add(step, origin_x);
+                let y = (height_f - bar_h).mul_add(0.5, origin_y);
+                let color = if fraction <= progress {
+                    played_color
+                } else {
+                    unplayed_color
+                };
+                window.paint_quad(fill(
+                    Bounds::new(point(px(x), px(y)), size(px(bar_width), px(bar_h))),
+                    color,
+                ));
+                if markers.get(ix).copied().unwrap_or(false) {
+                    let marker_y = (height_f - marker_h).mul_add(0.5, origin_y);
+                    window.paint_quad(fill(
+                        Bounds::new(
+                            point(px(x), px(marker_y)),
+                            size(px(bar_width), px(marker_h)),
+                        ),
+                        marker_color,
+                    ));
+                }
+            }
+        },
+    )
+    .w_full()
+    .h(height)
+    .into_any_element()
 }
 
 pub(super) struct WaveformSliderProps<'a> {
     pub(super) id: &'static str,
     pub(super) waveform: &'a CachedWaveform,
-    pub(super) height: f32,
+    pub(super) height: Rems,
     pub(super) progress: f64,
     pub(super) disabled: bool,
     pub(super) slider_state: &'a Entity<SliderState>,
@@ -319,7 +355,7 @@ pub(super) fn render_waveform_slider(
         .child(
             WaveSlider::new(props.slider_state)
                 .w_full()
-                .h(px(props.height))
+                .h(props.height)
                 .accessibility_label("Seek in track")
                 .track_focus(props.focus)
                 .disabled(props.disabled)
@@ -332,7 +368,7 @@ pub(super) fn render_waveform_slider(
                             SliderIndicator::new(props.slider_state)
                                 .absolute()
                                 .size_full()
-                                .child(render_waveform_bars(
+                                .child(render_waveform_canvas(
                                     props.waveform,
                                     props.height,
                                     props.progress,
@@ -379,6 +415,10 @@ pub(super) fn render_active_comment_popup<V: 'static>(
     cx: &Context<V>,
 ) -> Option<AnyElement> {
     let (index, closing) = playback.active_comment()?;
+    let reduce_motion = cx.reduce_motion();
+    if reduce_motion && closing {
+        return None;
+    }
     let comment = playback.comments().get(index)?;
     let fraction = playback
         .selected()
@@ -393,7 +433,7 @@ pub(super) fn render_active_comment_popup<V: 'static>(
                 / duration.approx_as::<f32>().unwrap_or_inf()
         })
         .clamp(0., 0.72);
-    let surface = div()
+    let card = div()
         .relative()
         .w_56()
         .p_3()
@@ -409,8 +449,11 @@ pub(super) fn render_active_comment_popup<V: 'static>(
             on_artist,
             on_seek,
             cx,
-        ))
-        .with_animation(
+        ));
+    let surface: AnyElement = if reduce_motion {
+        card.into_any_element()
+    } else {
+        card.with_animation(
             SharedString::from(format!(
                 "comment-{}-{index}-{}",
                 playback.play_generation_id(),
@@ -419,9 +462,13 @@ pub(super) fn render_active_comment_popup<V: 'static>(
             Animation::new(COMMENT_EXIT_DURATION),
             move |surface, delta| {
                 let visibility = if closing { 1. - delta } else { delta };
-                surface.opacity(visibility).top(px(6. * (1. - visibility)))
+                surface
+                    .opacity(visibility)
+                    .top(rems(0.375 * (1. - visibility)))
             },
-        );
+        )
+        .into_any_element()
+    };
     Some(
         deferred(
             div()
@@ -582,18 +629,12 @@ impl Render for DetailWaveformView {
             .map_or(0., |d| {
                 clamped_ratio_f32(playback.position().as_secs_f64(), ms_to_seconds(d))
             });
-        if (self.last_slider_ratio - ratio).abs() > 0.001 {
-            self.last_slider_ratio = ratio;
-            self.syncing_slider = true;
-            self.seek_slider
-                .update(cx, |slider, cx| slider.set_value(ratio, window, cx));
-            self.syncing_slider = false;
-        }
+        self.sync_slider_ratio(ratio, window, cx);
         render_waveform_slider(
             WaveformSliderProps {
                 id: "detail-waveform",
                 waveform: &self.waveform,
-                height: 96.,
+                height: rems(6.),
                 progress,
                 disabled: self.track.is_none(),
                 slider_state: &self.seek_slider,
@@ -621,15 +662,12 @@ mod tests {
         timeline.update(1_000, Duration::from_secs(10));
         assert_eq!(timeline.active(), Some((0, false)));
 
-        // Within 1 second, newer comment does not preempt active comment
         timeline.update(1_500, Duration::from_millis(10_500));
         assert_eq!(timeline.active(), Some((0, false)));
 
-        // After 4 seconds, comment transitions to closing state
         timeline.update(5_500, Duration::from_secs(14));
         assert_eq!(timeline.active(), Some((0, true)));
 
-        // After exit animation finishes, popup disappears
         timeline.update(5_700, Duration::from_millis(14_200));
         assert_eq!(timeline.active(), None);
     }

@@ -1,11 +1,13 @@
 //! Shared button, avatar, artwork, and formatting helpers for UI views.
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Selectable;
-use gpui_kit::component::{ActiveTheme, button::Button, button::ButtonVariants, h_flex};
+use gpui_kit::component::{
+    ActiveTheme, avatar::Avatar, button::Button, button::ButtonVariants, h_flex,
+};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, Pixels,
-    SharedString, Styled, div, img, px,
+    AnyElement, App, ElementId, InteractiveElement, IntoElement, ParentElement, Rems, SharedString,
+    Styled, div, img, rems,
 };
 
 pub(super) fn count(value: Option<u64>) -> String {
@@ -62,29 +64,19 @@ pub(super) fn icon_button(id: impl Into<ElementId>, icon: IconName, label: &'sta
         .accessibility_label(label)
 }
 
-pub(super) fn user_avatar(url: Option<&str>, size: Pixels, cx: &App) -> AnyElement {
-    url.map_or_else(
-        || {
-            h_flex()
-                .size(size)
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(cx.theme().muted)
-                .justify_center()
-                .child(IconName::UserRound)
-                .into_any_element()
-        },
-        |url| {
-            img(SharedString::from(url.to_owned()))
-                .size(size)
-                .flex_shrink_0()
-                .rounded_full()
-                .into_any_element()
-        },
-    )
+pub(super) fn user_avatar(url: Option<&str>, name: &str, size: Rems) -> AnyElement {
+    Avatar::new()
+        .size(size)
+        .flex_shrink_0()
+        .name(name.to_owned())
+        .placeholder(IconName::UserRound)
+        .when_some(url, |avatar, url| {
+            avatar.src(SharedString::from(url.to_owned()))
+        })
+        .into_any_element()
 }
 
-fn artwork_image(url: Option<&str>, size: Pixels, cx: &App) -> AnyElement {
+fn artwork_image(url: Option<&str>, size: Rems, cx: &App) -> AnyElement {
     url.map_or_else(
         || {
             h_flex()
@@ -93,7 +85,7 @@ fn artwork_image(url: Option<&str>, size: Pixels, cx: &App) -> AnyElement {
                 .bg(cx.theme().muted)
                 .justify_center()
                 .text_color(cx.theme().muted_foreground)
-                .child("♫")
+                .child(IconName::Music)
                 .into_any_element()
         },
         |url| {
@@ -117,14 +109,14 @@ pub(super) fn artwork_button(
         .size_12()
         .flex_shrink_0()
         .accessibility_label(label)
-        .child(artwork_image(url, px(48.), cx))
+        .child(artwork_image(url, rems(3.), cx))
 }
 
 pub(super) fn playback_artwork(
     id: impl Into<ElementId>,
     url: Option<&str>,
     title: &str,
-    size: Pixels,
+    size: Rems,
     active: bool,
     cx: &App,
 ) -> Button {

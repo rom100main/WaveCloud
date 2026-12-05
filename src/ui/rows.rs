@@ -2,7 +2,7 @@
 use gpui_kit::component::{ActiveTheme, h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, div, px,
+    AnyElement, App, Context, IntoElement, ParentElement, SharedString, Styled, div, rems,
 };
 
 use super::WorkspaceView;
@@ -67,7 +67,7 @@ impl WorkspaceView {
             SharedString::from(format!("collection-image-{playlist_id}")),
             playlist_artwork_url(playlist),
             &playlist.title,
-            px(48.),
+            rems(3.),
             active,
             cx,
         )
@@ -162,7 +162,7 @@ impl WorkspaceView {
                 .as_deref()
                 .or(track.user.avatar_url.as_deref()),
             &track.title,
-            px(48.),
+            rems(3.),
             active,
             cx,
         )

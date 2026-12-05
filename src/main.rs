@@ -9,7 +9,20 @@ use gpui_kit::{
 };
 use soundcumulus::ui;
 
-gpui_kit::assets::icon_assets!(ExtraIcons, [LogOut, UserRound, Shuffle, Repeat, Repeat1]);
+gpui_kit::assets::icon_assets!(
+    ExtraIcons,
+    [
+        LogOut,
+        Music,
+        Repeat,
+        Repeat1,
+        Shuffle,
+        SkipBack,
+        SkipForward,
+        UserRound,
+        Volume2
+    ]
+);
 
 struct AppAssets;
 
