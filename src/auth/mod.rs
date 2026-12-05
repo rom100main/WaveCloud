@@ -4,7 +4,7 @@ mod token_store;
 
 use std::fmt;
 
-pub use login::{LoginView, LoginWebEvent, is_soundcloud_page_url};
+pub use login::LoginView;
 pub use token_store::{clear_token, load_token, save_token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

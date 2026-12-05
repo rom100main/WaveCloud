@@ -25,6 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt as _;
+use futures::future::{Either, select};
 use gpui_kit::component::{
     Theme, WindowExt as _,
     input::{InputEvent, InputState},
@@ -39,9 +40,7 @@ use self::catalog::{
     CatalogProjection, ListUpdate, PlaylistSource, ProjectionInputs, dedup_by_key,
 };
 use self::navigation::NavigationSnapshot;
-use crate::auth::{
-    LoginView, LoginWebEvent, clear_token, is_soundcloud_page_url, load_token, save_token,
-};
+use crate::auth::{LoginView, clear_token, load_token, save_token};
 use crate::soundcloud::{
     ApiError, Comment, OAuthToken, Playlist, PlaylistId, SoundCloudClient, Track, User,
 };
@@ -638,29 +637,7 @@ impl WorkspaceView {
         }
     }
 
-    fn handle_login_event(&mut self, event: LoginWebEvent, cx: &mut Context<Self>) -> bool {
-        let Some(login) = &self.auth.login else {
-            return false;
-        };
-        match event {
-            LoginWebEvent::RedirectInPlace(url) => {
-                login.load_url(&url, cx);
-                false
-            }
-            LoginWebEvent::PageFinished(url) => {
-                if !is_soundcloud_page_url(&url) || self.browse.loading {
-                    return false;
-                }
-                if let Some(token) = login.oauth_token(cx) {
-                    self.finish_login_with_token(token, cx);
-                    return false;
-                }
-                !url.contains("/signin")
-            }
-        }
-    }
-
-    fn check_deferred_login_token(&mut self, cx: &mut Context<Self>) -> bool {
+    fn try_finish_login(&mut self, cx: &mut Context<Self>) -> bool {
         let Some(login) = &self.auth.login else {
             return true;
         };
@@ -674,7 +651,7 @@ impl WorkspaceView {
     }
 
     pub fn start_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (login, mut events) = match LoginView::new(window, cx) {
+        let (login, mut page_loads) = match LoginView::new(window, cx) {
             Ok(pair) => pair,
             Err(error) => {
                 self.browse.status = Some(error.to_string());
@@ -685,20 +662,16 @@ impl WorkspaceView {
         self.auth.login = Some(login);
         self.browse.status = None;
         self.auth.login_task = Some(cx.spawn(async move |this, cx| {
-            while let Some(event) = events.next().await {
-                let schedule_recheck = this
-                    .update(cx, |this, cx| this.handle_login_event(event, cx))
-                    .unwrap_or(false);
-                if schedule_recheck {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(500))
-                        .await;
-                    let done = this
-                        .update(cx, Self::check_deferred_login_token)
-                        .unwrap_or(true);
-                    if done {
-                        break;
-                    }
+            loop {
+                let next_load = page_loads.next();
+                let tick = cx.background_executor().timer(Duration::from_secs(1));
+                match select(next_load, tick).await {
+                    Either::Left((None, _)) => break,
+                    Either::Left((Some(()), _)) | Either::Right(((), _)) => {}
+                }
+                let done = this.update(cx, Self::try_finish_login).unwrap_or(true);
+                if done {
+                    break;
                 }
             }
         }));
