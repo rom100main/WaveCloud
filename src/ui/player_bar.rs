@@ -47,7 +47,7 @@ impl PlayerBarView {
     #[must_use]
     pub fn new(
         playback: Entity<PlaybackController>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let seek_slider = cx.new(|_| SliderState::new().min(0.).max(1.).step(0.001));

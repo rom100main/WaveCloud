@@ -43,7 +43,7 @@ fn host_matches_suffix(host: &str, suffix: &str) -> bool {
                 == Some(&b'.'))
 }
 
-pub(crate) fn is_soundcloud_domain(domain: Option<&str>) -> bool {
+fn is_soundcloud_domain(domain: Option<&str>) -> bool {
     domain.is_some_and(|domain| {
         let trimmed = domain.trim_start_matches('.');
         host_matches_suffix(trimmed, "soundcloud.com")

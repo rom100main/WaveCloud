@@ -3,11 +3,16 @@
     windows_subsystem = "windows"
 )]
 
+mod audio;
+mod auth;
+mod soundcloud;
+mod ui;
+
 use gpui_kit::{
     AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions, point, px, rgb, size,
 };
-use soundcumulus::{soundcloud::SoundCloudClient, ui};
+use soundcloud::SoundCloudClient;
 
 gpui_kit::assets::icon_assets!(
     ExtraIcons,

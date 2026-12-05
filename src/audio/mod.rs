@@ -1,16 +1,16 @@
 //! Audio playback, bounded streaming, M3U8 parsing, and queue ordering.
-pub mod m3u8;
+mod m3u8;
 mod play_order;
 mod player;
-pub mod stream;
+mod stream;
 
 use std::fmt;
 
 use crate::soundcloud::ApiError;
 
 pub use play_order::{PlayOrder, RepeatMode};
-pub use player::{Player, SeekOutcome, prepare_track_stream};
-pub use stream::{ActiveStream, HlsStreamHandle, PreparedStream, StreamState};
+pub use player::{Player, prepare_track_stream};
+pub use stream::PreparedStream;
 
 /// Typed errors produced while resolving, decoding, or playing audio.
 #[derive(Clone, Debug, PartialEq, Eq)]

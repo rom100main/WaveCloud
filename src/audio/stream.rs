@@ -95,6 +95,7 @@ impl SegmentCache {
         self.order.push_back(index);
     }
 
+    #[cfg(test)]
     #[must_use]
     pub const fn cached_bytes(&self) -> usize {
         self.total_bytes

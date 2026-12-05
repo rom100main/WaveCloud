@@ -119,15 +119,10 @@ impl EventEmitter<PlaybackEvent> for PlaybackController {}
 impl PlaybackController {
     #[must_use]
     pub fn new(client: SoundCloudClient) -> Self {
-        Self::with_player(client, Player::new())
-    }
-
-    #[must_use]
-    pub fn with_player(client: SoundCloudClient, player: Player) -> Self {
         Self {
             client,
             token: None,
-            player,
+            player: Player::new(),
             state: PlaybackState::Idle,
             selected: None,
             queue: Vec::new(),
@@ -242,11 +237,6 @@ impl PlaybackController {
     #[must_use]
     pub const fn play_generation_id(&self) -> u64 {
         self.play_generation.0
-    }
-
-    #[must_use]
-    pub const fn is_clock_running(&self) -> bool {
-        self.clock_task.is_some()
     }
 
     // --- Auth & lifecycle ---

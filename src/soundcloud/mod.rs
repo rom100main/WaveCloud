@@ -7,6 +7,5 @@ pub use client::{
 };
 pub use types::{
     ApiError, AudioStream, Comment, OAuthToken, Playlist, PlaylistId, PlaylistKind, QueueEntry,
-    QueueEntryId, StreamProtocol, StreamQuality, Track, TrackId, Transcoding, TransportErrorKind,
-    User, UserId,
+    QueueEntryId, StreamProtocol, Track, TrackId, User,
 };

@@ -1,10 +1,10 @@
 //! Authentication webview and persistent OAuth token storage.
-pub mod login;
-pub mod token_store;
+mod login;
+mod token_store;
 
 use std::fmt;
 
-pub use login::{LoginView, LoginWebEvent, is_allowed_navigation_url, is_soundcloud_page_url};
+pub use login::{LoginView, LoginWebEvent, is_soundcloud_page_url};
 pub use token_store::{clear_token, load_token, save_token};
 
 #[derive(Clone, Debug, PartialEq, Eq)]

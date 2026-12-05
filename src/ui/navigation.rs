@@ -76,6 +76,7 @@ impl<T> NavigationHistory<T> {
         !self.forward.is_empty()
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn back_len(&self) -> usize {
         self.back.len()

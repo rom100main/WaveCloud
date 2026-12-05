@@ -969,8 +969,8 @@ pub fn stream_candidates(track: &Track) -> Result<Vec<&Transcoding>, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::types::{StreamProtocol, StreamQuality};
     use super::*;
-    use crate::soundcloud::{StreamProtocol, StreamQuality};
 
     #[test]
     fn validates_media_api_waveform_and_redirect_urls_strictly() {

@@ -8,17 +8,18 @@ mod catalog;
 mod content;
 mod keyboard;
 mod navigation;
-pub mod playback;
+mod playback;
 mod player_bar;
 mod rows;
 mod shell;
-pub mod waveform;
+mod waveform;
 
-pub use keyboard::{KeyboardNavigation, KeyboardRegion, RegionCounts, init_shortcuts};
-pub use navigation::NavigationHistory;
-pub use playback::{PlaybackController, PlaybackEvent, PlaybackState};
-pub use player_bar::{PlayerBarEvent, PlayerBarView};
-pub use waveform::{CachedWaveform, CommentTimeline, DetailWaveformEvent, DetailWaveformView};
+pub use keyboard::init_shortcuts;
+use keyboard::{KeyboardNavigation, KeyboardRegion};
+use navigation::NavigationHistory;
+use playback::{PlaybackController, PlaybackEvent};
+use player_bar::{PlayerBarEvent, PlayerBarView};
+use waveform::{DetailWaveformEvent, DetailWaveformView};
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -61,7 +62,7 @@ impl Generation {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum LibraryTab {
+enum LibraryTab {
     #[default]
     Favorites,
     Playlists,
@@ -72,7 +73,7 @@ pub(super) enum LibraryTab {
 }
 
 impl LibraryTab {
-    pub(super) const ALL: &[Self] = &[
+    const ALL: &[Self] = &[
         Self::Favorites,
         Self::Playlists,
         Self::Albums,
@@ -81,7 +82,7 @@ impl LibraryTab {
         Self::History,
     ];
 
-    pub(super) const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Favorites => "Favorites",
             Self::Playlists => "Playlists",
@@ -92,13 +93,13 @@ impl LibraryTab {
         }
     }
 
-    pub(super) fn step(self, forward: bool) -> Option<Self> {
+    fn step(self, forward: bool) -> Option<Self> {
         step_slice(Self::ALL, self, forward)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum SearchTab {
+enum SearchTab {
     #[default]
     Tracks,
     Artists,
@@ -106,9 +107,9 @@ pub(super) enum SearchTab {
 }
 
 impl SearchTab {
-    pub(super) const ALL: &[Self] = &[Self::Tracks, Self::Artists, Self::Playlists];
+    const ALL: &[Self] = &[Self::Tracks, Self::Artists, Self::Playlists];
 
-    pub(super) const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::Tracks => "Tracks",
             Self::Artists => "Artists",
@@ -116,13 +117,13 @@ impl SearchTab {
         }
     }
 
-    pub(super) fn step(self, forward: bool) -> Option<Self> {
+    fn step(self, forward: bool) -> Option<Self> {
         step_slice(Self::ALL, self, forward)
     }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) enum ArtistTab {
+enum ArtistTab {
     #[default]
     All,
     PopularTracks,
@@ -133,7 +134,7 @@ pub(super) enum ArtistTab {
 }
 
 impl ArtistTab {
-    pub(super) const ALL: &[Self] = &[
+    const ALL: &[Self] = &[
         Self::All,
         Self::PopularTracks,
         Self::Tracks,
@@ -142,7 +143,7 @@ impl ArtistTab {
         Self::Reposts,
     ];
 
-    pub(super) const fn label(self) -> &'static str {
+    const fn label(self) -> &'static str {
         match self {
             Self::All => "All",
             Self::PopularTracks => "Popular tracks",
@@ -153,7 +154,7 @@ impl ArtistTab {
         }
     }
 
-    pub(super) fn step(self, forward: bool) -> Option<Self> {
+    fn step(self, forward: bool) -> Option<Self> {
         step_slice(Self::ALL, self, forward)
     }
 }
@@ -169,13 +170,13 @@ fn step_slice<T: Copy + PartialEq>(items: &[T], current: T, forward: bool) -> Op
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum ArtistSource {
+enum ArtistSource {
     Following,
     Search,
 }
 
 impl ArtistSource {
-    pub(super) const fn namespace(self) -> &'static str {
+    const fn namespace(self) -> &'static str {
         match self {
             Self::Following => "following",
             Self::Search => "search-artist",
@@ -184,13 +185,13 @@ impl ArtistSource {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum CommentSurface {
+enum CommentSurface {
     Detail,
     Popup,
 }
 
 impl CommentSurface {
-    pub(super) const fn prefix(self) -> &'static str {
+    const fn prefix(self) -> &'static str {
         match self {
             Self::Detail => "detail",
             Self::Popup => "popup",
@@ -199,7 +200,7 @@ impl CommentSurface {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum Page {
+enum Page {
     Home,
     Feed,
     Search,
@@ -223,7 +224,7 @@ impl Page {
         }
     }
 
-    pub(super) fn viewed_track(&self) -> Option<&Track> {
+    fn viewed_track(&self) -> Option<&Track> {
         match self {
             Self::Track(track) => Some(track),
             _ => None,
@@ -239,19 +240,19 @@ impl PartialEq for Page {
 
 /// Lightweight O(1)-clonable browse snapshot stored inside [`NavigationHistory`].
 #[derive(Clone)]
-pub(super) struct BrowseSnapshot {
-    pub(super) page: Page,
-    pub(super) viewed_favorites_generation: Option<Generation>,
-    pub(super) library_tab: LibraryTab,
-    pub(super) search_tab: SearchTab,
-    pub(super) artist_tab: ArtistTab,
-    pub(super) title: String,
-    pub(super) tracks: Arc<[Track]>,
-    pub(super) artist_playlists: Arc<[Playlist]>,
-    pub(super) following: Arc<[User]>,
-    pub(super) search_users: Arc<[User]>,
-    pub(super) search_playlists: Arc<[Playlist]>,
-    pub(super) loading: bool,
+struct BrowseSnapshot {
+    page: Page,
+    viewed_favorites_generation: Option<Generation>,
+    library_tab: LibraryTab,
+    search_tab: SearchTab,
+    artist_tab: ArtistTab,
+    title: String,
+    tracks: Arc<[Track]>,
+    artist_playlists: Arc<[Playlist]>,
+    following: Arc<[User]>,
+    search_users: Arc<[User]>,
+    search_playlists: Arc<[Playlist]>,
+    loading: bool,
 }
 
 struct BrowseState {
@@ -369,9 +370,6 @@ pub struct WorkspaceView {
     _subscriptions: Vec<Subscription>,
 }
 
-/// Convenience alias preserving the application view name.
-pub type SoundCumulus = WorkspaceView;
-
 impl WorkspaceView {
     #[must_use]
     pub fn new(client: SoundCloudClient, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -479,11 +477,6 @@ impl WorkspaceView {
                 detail_sub,
             ],
         }
-    }
-
-    #[must_use]
-    pub const fn playback(&self) -> &Entity<PlaybackController> {
-        &self.playback
     }
 
     fn playlist_at(&self, source: PlaylistSource, index: usize) -> Option<&Playlist> {

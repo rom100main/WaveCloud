@@ -46,6 +46,7 @@ impl Default for PlayOrder {
 }
 
 impl PlayOrder {
+    #[cfg(test)]
     #[must_use]
     pub fn with_seed(seed: u64) -> Self {
         Self {
