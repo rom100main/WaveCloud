@@ -22,6 +22,9 @@ use super::types::{
 
 const API_HOST: &str = "api-v2.soundcloud.com";
 const API_BASE: &str = "https://api-v2.soundcloud.com";
+const WEB_HOME_URL: &str = "https://soundcloud.com/";
+const ASSET_HOST: &str = "a-v2.sndcdn.com";
+const ASSET_URL_PREFIX: &str = "https://a-v2.sndcdn.com/assets/";
 const WAVEFORM_HOST: &str = "wave.sndcdn.com";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
@@ -178,6 +181,75 @@ fn validate_api_url(raw: &str) -> Result<Url, ApiError> {
         return Err(ApiError::ProtocolViolation("untrusted API host"));
     }
     Ok(url)
+}
+
+fn extract_asset_script_urls(html: &str) -> Vec<Url> {
+    let mut urls = Vec::new();
+    let mut rest = html;
+    while let Some(pos) = rest.find(ASSET_URL_PREFIX) {
+        let Some(after) = rest.get(pos..) else {
+            break;
+        };
+        let end = after
+            .find(['"', '\'', '<', '>', ' '])
+            .unwrap_or(after.len());
+        let Some(candidate) = after.get(..end) else {
+            break;
+        };
+        if std::path::Path::new(candidate)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+            && let Ok(url) = Url::parse(candidate)
+            && is_safe_https_domain_url(&url)
+            && url.host_str() == Some(ASSET_HOST)
+        {
+            urls.push(url);
+        }
+        rest = after.get(end..).unwrap_or_default();
+    }
+    urls
+}
+
+fn extract_client_id(script: &str) -> Option<String> {
+    for marker in ["client_id:\"", "client_id=\""] {
+        let mut rest = script;
+        while let Some(pos) = rest.find(marker) {
+            let Some(after) = rest.get(pos.saturating_add(marker.len())..) else {
+                break;
+            };
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            if let Some(candidate) = after.get(..end)
+                && (16..=64).contains(&candidate.len())
+                && candidate
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+            {
+                return Some(candidate.to_owned());
+            }
+            rest = after.get(end..).unwrap_or_default();
+        }
+    }
+    None
+}
+
+fn resolve_next_page_url(
+    href: &str,
+    carry_client_id: Option<&str>,
+    visited: &HashSet<String>,
+) -> Result<Option<Url>, ApiError> {
+    let mut next_url = validate_api_url(href)?;
+    if let Some(cid) = carry_client_id
+        && !next_url.query_pairs().any(|(k, _)| k == "client_id")
+    {
+        next_url.query_pairs_mut().append_pair("client_id", cid);
+    }
+    if visited.contains(next_url.as_str()) {
+        Err(ApiError::ProtocolViolation("pagination loop detected"))
+    } else {
+        Ok(Some(next_url))
+    }
 }
 
 fn api_url(segments: &[&str], query: &[(&str, &str)]) -> Result<Url, ApiError> {
@@ -339,6 +411,30 @@ impl SoundCloudClient {
         self.client_id.read().ok().and_then(|guard| guard.clone())
     }
 
+    fn set_client_id(&self, client_id: Option<String>) {
+        if let Ok(mut guard) = self.client_id.write() {
+            *guard = client_id;
+        }
+    }
+
+    async fn discover_client_id(&self) -> Result<String, ApiError> {
+        let home_url =
+            Url::parse(WEB_HOME_URL).map_err(|_| ApiError::ProtocolViolation("invalid web URL"))?;
+        let html_bytes = self.get_bytes(home_url, None).await?;
+        let html = String::from_utf8_lossy(&html_bytes);
+        for script_url in extract_asset_script_urls(&html).into_iter().rev().take(8) {
+            let Ok(bytes) = self.get_bytes(script_url, None).await else {
+                continue;
+            };
+            let script = String::from_utf8_lossy(&bytes);
+            if let Some(client_id) = extract_client_id(&script) {
+                self.set_client_id(Some(client_id.clone()));
+                return Ok(client_id);
+            }
+        }
+        Err(ApiError::Forbidden)
+    }
+
     fn auth_header(token: &OAuthToken) -> Result<HeaderValue, ApiError> {
         HeaderValue::from_str(&format!("OAuth {}", token.as_str()))
             .map_err(|_| ApiError::ProtocolViolation("invalid OAuth token header"))
@@ -480,11 +576,17 @@ impl SoundCloudClient {
         first_url: Result<Url, ApiError>,
         limit: PageLimit,
     ) -> Pin<Box<dyn Stream<Item = Result<Vec<T>, ApiError>> + Send + '_>> {
+        let carry_client_id = first_url.as_ref().ok().and_then(|u| {
+            u.query_pairs()
+                .find(|(k, _)| k == "client_id")
+                .map(|(_, v)| v.into_owned())
+        });
         let state = (first_url.map(Some), HashSet::new(), 0_usize, 0_usize);
         Box::pin(futures::stream::unfold(
             state,
             move |(next_res, mut visited, mut pages, mut count)| {
                 let token = token.clone();
+                let carry_client_id = carry_client_id.clone();
                 async move {
                     let url = match next_res {
                         Ok(Some(url)) => url,
@@ -513,14 +615,8 @@ impl SoundCloudClient {
                     count = count.saturating_add(items.len());
                     let next = if pages >= limit.max_pages || count >= limit.max_items {
                         Ok(None)
-                    } else if let Some(href) = next_href {
-                        match validate_api_url(&href) {
-                            Ok(next_url) if visited.contains(next_url.as_str()) => {
-                                Err(ApiError::ProtocolViolation("pagination loop detected"))
-                            }
-                            Ok(next_url) => Ok(Some(next_url)),
-                            Err(err) => Err(err),
-                        }
+                    } else if let Some(href) = next_href.filter(|value| !value.is_empty()) {
+                        resolve_next_page_url(&href, carry_client_id.as_deref(), &visited)
                     } else {
                         Ok(None)
                     };
@@ -839,8 +935,26 @@ impl SoundCloudClient {
         Ok(waveform.samples)
     }
 
-    /// Fetches comments for a track using the OAuth header first, falling back
-    /// to a session-configured `client_id` only if authorization requires it.
+    async fn fetch_comments_pages(
+        &self,
+        token: &OAuthToken,
+        track_id: &TrackId,
+        client_id: Option<&str>,
+    ) -> Result<Vec<Comment>, ApiError> {
+        let mut query = vec![("filter_replies", "0"), ("threaded", "1"), ("limit", "200")];
+        if let Some(client_id) = client_id {
+            query.push(("client_id", client_id));
+        }
+        let url = api_url(&["tracks", track_id.as_str(), "comments"], &query)?;
+        let mut comments: Vec<Comment> = self.all_pages(token, url).await?;
+        for comment in &mut comments {
+            comment.normalize();
+        }
+        Ok(comments)
+    }
+
+    /// Fetches comments for a track, dynamically discovering `SoundCloud`'s
+    /// public web `client_id` once per session when the endpoint requires it.
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
@@ -849,34 +963,27 @@ impl SoundCloudClient {
         token: &OAuthToken,
         track_id: &TrackId,
     ) -> Result<Vec<Comment>, ApiError> {
-        let url = api_url(
-            &["tracks", track_id.as_str(), "comments"],
-            &[("filter_replies", "0"), ("threaded", "1")],
-        )?;
-        let result: Result<Page<Comment>, ApiError> = self.get_json(url, Some(token)).await;
-        let page = match result {
-            Ok(page) => page,
-            Err(ApiError::Unauthorized | ApiError::Forbidden) => {
-                let Some(client_id) = self.current_client_id() else {
-                    return Err(ApiError::Forbidden);
-                };
-                let fallback_url = api_url(
-                    &["tracks", track_id.as_str(), "comments"],
-                    &[
-                        ("filter_replies", "0"),
-                        ("threaded", "1"),
-                        ("client_id", &client_id),
-                    ],
-                )?;
-                self.get_json(fallback_url, Some(token)).await?
+        if let Some(cached) = self.current_client_id() {
+            match self
+                .fetch_comments_pages(token, track_id, Some(&cached))
+                .await
+            {
+                Ok(comments) => return Ok(comments),
+                Err(ApiError::Unauthorized | ApiError::Forbidden) => {
+                    self.set_client_id(None);
+                }
+                Err(error) => return Err(error),
             }
-            Err(error) => return Err(error),
-        };
-        let mut comments = page.into_parts().0;
-        for comment in &mut comments {
-            comment.normalize();
+        } else {
+            match self.fetch_comments_pages(token, track_id, None).await {
+                Ok(comments) => return Ok(comments),
+                Err(ApiError::Unauthorized | ApiError::Forbidden) => {}
+                Err(error) => return Err(error),
+            }
         }
-        Ok(comments)
+        let client_id = self.discover_client_id().await?;
+        self.fetch_comments_pages(token, track_id, Some(&client_id))
+            .await
     }
 
     /// Resolves a transcoding endpoint into a playable [`AudioStream`] URL.
@@ -984,6 +1091,19 @@ mod tests {
 
         assert!(validate_api_url("https://api-v2.soundcloud.com/tracks/1").is_ok());
         assert!(validate_api_url("https://evil.example/tracks/1").is_err());
+
+        let html = r#"<script src="https://a-v2.sndcdn.com/assets/0-abc.js"></script><script src="https://evil.example/assets/1.js"></script>"#;
+        let scripts = extract_asset_script_urls(html);
+        assert_eq!(scripts.len(), 1);
+        assert_eq!(
+            scripts.first().map(Url::as_str),
+            Some("https://a-v2.sndcdn.com/assets/0-abc.js")
+        );
+        assert_eq!(
+            extract_client_id(r#"foo={client_id:"EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3",x:1}"#),
+            Some("EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3".to_owned())
+        );
+        assert_eq!(extract_client_id(r#"client_id:"short""#), None);
     }
 
     #[test]
