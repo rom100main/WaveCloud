@@ -15,56 +15,25 @@ use url::Url;
 
 use super::PlayerError;
 use super::m3u8::{ByteRange, MediaPlaylist, PlaylistDoc, parse_m3u8, select_best_variant};
-use super::output::BoxedAudioSource;
 use crate::soundcloud::{
     ApiError, AudioStream, ByteStream, HttpRequest, HttpResponse, HttpTransport, StreamProtocol,
     validate_media_url,
 };
 
-const DEFAULT_PREBUFFER_BYTES: usize = 64 * 1024;
-const DEFAULT_HLS_CACHE_CAP_BYTES: usize = 16 * 1024 * 1024;
-const DEFAULT_HLS_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
+pub(super) type AudioSource = Box<dyn rodio::Source + Send>;
+
+const PREBUFFER_BYTES: usize = 64 * 1024;
+const HLS_CACHE_CAP_BYTES: usize = 16 * 1024 * 1024;
+const HLS_READAHEAD_BYTES: usize = 2 * 1024 * 1024;
+const SEGMENT_RETRY_DELAYS: [Duration; 3] = [
+    Duration::from_millis(250),
+    Duration::from_millis(750),
+    Duration::from_secs(2),
+];
 const PLAYLIST_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const SEGMENT_FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const RANGE_SEEK_THRESHOLD_BYTES: u64 = 256 * 1024;
 const RANGE_WINDOW_BYTES: u64 = 256 * 1024;
-
-/// Tunable bounds and retry delays for audio streaming.
-#[derive(Clone, Copy, Debug)]
-pub struct StreamConfig {
-    pub prebuffer_bytes: usize,
-    pub hls_cache_cap_bytes: usize,
-    pub hls_readahead_bytes: usize,
-    pub segment_retry_delays: [Duration; 3],
-}
-
-impl Default for StreamConfig {
-    fn default() -> Self {
-        Self {
-            prebuffer_bytes: DEFAULT_PREBUFFER_BYTES,
-            hls_cache_cap_bytes: DEFAULT_HLS_CACHE_CAP_BYTES,
-            hls_readahead_bytes: DEFAULT_HLS_READAHEAD_BYTES,
-            segment_retry_delays: [
-                Duration::from_millis(250),
-                Duration::from_millis(750),
-                Duration::from_secs(2),
-            ],
-        }
-    }
-}
-
-impl StreamConfig {
-    /// Configuration with zero retry sleep delays for fast deterministic tests.
-    #[must_use]
-    pub const fn fast_for_tests() -> Self {
-        Self {
-            prebuffer_bytes: DEFAULT_PREBUFFER_BYTES,
-            hls_cache_cap_bytes: DEFAULT_HLS_CACHE_CAP_BYTES,
-            hls_readahead_bytes: DEFAULT_HLS_READAHEAD_BYTES,
-            segment_retry_delays: [Duration::ZERO, Duration::ZERO, Duration::ZERO],
-        }
-    }
-}
 
 /// Lifecycle state of an active audio download.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -297,21 +266,10 @@ pub struct HlsStreamHandle {
     cache: Arc<Mutex<SegmentCache>>,
     transport: Arc<dyn HttpTransport>,
     mime_type: String,
-    config: StreamConfig,
     active_queue: Mutex<Arc<ChunkQueue>>,
 }
 
 impl HlsStreamHandle {
-    #[must_use]
-    pub fn playlist(&self) -> &MediaPlaylist {
-        &self.playlist
-    }
-
-    #[must_use]
-    pub fn cached_bytes(&self) -> usize {
-        self.cache.lock().map_or(0, |cache| cache.cached_bytes())
-    }
-
     fn current_queue(&self) -> Option<Arc<ChunkQueue>> {
         self.active_queue
             .lock()
@@ -336,7 +294,6 @@ impl HlsStreamHandle {
         cache: &Arc<Mutex<SegmentCache>>,
         segment: &super::m3u8::MediaSegment,
         index: usize,
-        retry_delays: [Duration; 3],
     ) -> Result<Bytes, PlayerError> {
         if let Some(hit) = cache.lock().ok().and_then(|mut c| c.get(index)) {
             return Ok(hit);
@@ -345,7 +302,6 @@ impl HlsStreamHandle {
             transport,
             &segment.url,
             segment.byte_range,
-            retry_delays,
         ))?;
         if let Ok(mut c) = cache.lock() {
             c.insert(index, data.clone());
@@ -361,7 +317,6 @@ impl HlsStreamHandle {
         let playlist = Arc::clone(&self.playlist);
         let cache = Arc::clone(&self.cache);
         let transport = Arc::clone(&self.transport);
-        let retry_delays = self.config.segment_retry_delays;
 
         std::thread::Builder::new()
             .name("soundcumulus-hls".into())
@@ -373,13 +328,7 @@ impl HlsStreamHandle {
                     let Some(segment) = playlist.segments.get(index) else {
                         break;
                     };
-                    match Self::load_segment_blocking(
-                        &transport,
-                        &cache,
-                        segment,
-                        index,
-                        retry_delays,
-                    ) {
+                    match Self::load_segment_blocking(&transport, &cache, segment, index) {
                         Ok(bytes) => {
                             if !queue.push_blocking(bytes) {
                                 return;
@@ -401,8 +350,8 @@ impl HlsStreamHandle {
         &self,
         start_segment: usize,
         initial_bytes: Option<Bytes>,
-    ) -> Result<(Arc<ChunkQueue>, BoxedAudioSource), PlayerError> {
-        let queue = ChunkQueue::new(self.config.hls_readahead_bytes);
+    ) -> Result<(Arc<ChunkQueue>, AudioSource), PlayerError> {
+        let queue = ChunkQueue::new(HLS_READAHEAD_BYTES);
         if let Some(init) = &self.init_bytes {
             let _ = queue.push_immediate(init.clone());
         }
@@ -415,18 +364,12 @@ impl HlsStreamHandle {
             next_index = next_index.saturating_add(1);
         }
 
-        while prebuffered < self.config.prebuffer_bytes && next_index < self.playlist.segments.len()
-        {
+        while prebuffered < PREBUFFER_BYTES && next_index < self.playlist.segments.len() {
             let Some(segment) = self.playlist.segments.get(next_index) else {
                 break;
             };
-            let bytes = Self::load_segment_blocking(
-                &self.transport,
-                &self.cache,
-                segment,
-                next_index,
-                self.config.segment_retry_delays,
-            )?;
+            let bytes =
+                Self::load_segment_blocking(&self.transport, &self.cache, segment, next_index)?;
             prebuffered = prebuffered.saturating_add(bytes.len());
             let _ = queue.push_immediate(bytes);
             next_index = next_index.saturating_add(1);
@@ -459,7 +402,7 @@ impl HlsStreamHandle {
     pub fn reposition(
         &self,
         target: Duration,
-    ) -> Result<Option<(Duration, BoxedAudioSource)>, PlayerError> {
+    ) -> Result<Option<(Duration, AudioSource)>, PlayerError> {
         let Some((seg_ix, seg_start)) = self.playlist.segment_at(target) else {
             return Ok(None);
         };
@@ -768,7 +711,7 @@ impl ProgressiveStreamHandle {
     ///
     /// # Errors
     /// Returns [`PlayerError::UnsupportedFormat`] if decoding fails.
-    pub fn rebuild_decoder(&self) -> Result<Option<BoxedAudioSource>, PlayerError> {
+    pub fn rebuild_decoder(&self) -> Result<Option<AudioSource>, PlayerError> {
         let Some(len) = self.shared.known_len() else {
             return Ok(None);
         };
@@ -810,18 +753,13 @@ impl ActiveStream {
 
 /// Fully prebuffered stream ready to attach to [`super::Player`].
 pub struct PreparedStream {
-    pub(super) source: BoxedAudioSource,
+    pub(super) source: AudioSource,
     pub(super) active: ActiveStream,
 }
 
 impl PreparedStream {
     pub fn cancel(&self) {
         self.active.cancel();
-    }
-
-    #[must_use]
-    pub const fn active_stream(&self) -> &ActiveStream {
-        &self.active
     }
 }
 
@@ -912,14 +850,13 @@ async fn fetch_segment_with_retries(
     transport: &Arc<dyn HttpTransport>,
     url: &Url,
     range: Option<ByteRange>,
-    retry_delays: [Duration; 3],
 ) -> Result<Bytes, PlayerError> {
     let mut attempt = 0_usize;
     loop {
         match fetch_url_bytes(transport, url, range, Some(SEGMENT_FETCH_TIMEOUT)).await {
             Ok(bytes) => return Ok(bytes),
             Err(error) => {
-                let Some(&delay) = retry_delays.get(attempt) else {
+                let Some(&delay) = SEGMENT_RETRY_DELAYS.get(attempt) else {
                     return Err(if is_transient_segment_error(&error) {
                         PlayerError::StreamInterrupted
                     } else {
@@ -958,7 +895,6 @@ async fn prepare_hls_stream(
     transport: &Arc<dyn HttpTransport>,
     url: &Url,
     mime_type: &str,
-    config: StreamConfig,
 ) -> Result<PreparedStream, PlayerError> {
     let playlist = match fetch_playlist_doc(transport, url).await? {
         PlaylistDoc::Media(media) => media,
@@ -978,43 +914,31 @@ async fn prepare_hls_stream(
     }
 
     let init_bytes = if let Some((ref map_url, map_range)) = playlist.init_map {
-        Some(
-            fetch_segment_with_retries(transport, map_url, map_range, config.segment_retry_delays)
-                .await?,
-        )
+        Some(fetch_segment_with_retries(transport, map_url, map_range).await?)
     } else {
         None
     };
 
     let first_bytes = if let Some(first_seg) = playlist.segments.first() {
-        Some(
-            fetch_segment_with_retries(
-                transport,
-                &first_seg.url,
-                first_seg.byte_range,
-                config.segment_retry_delays,
-            )
-            .await?,
-        )
+        Some(fetch_segment_with_retries(transport, &first_seg.url, first_seg.byte_range).await?)
     } else {
         None
     };
 
-    let cache = Arc::new(Mutex::new(SegmentCache::new(config.hls_cache_cap_bytes)));
+    let cache = Arc::new(Mutex::new(SegmentCache::new(HLS_CACHE_CAP_BYTES)));
     if let Some(ref first) = first_bytes
         && let Ok(mut guard) = cache.lock()
     {
         guard.insert(0, first.clone());
     }
 
-    let placeholder_queue = ChunkQueue::new(config.hls_readahead_bytes);
+    let placeholder_queue = ChunkQueue::new(HLS_READAHEAD_BYTES);
     let handle = HlsStreamHandle {
         playlist: Arc::new(playlist),
         init_bytes,
         cache,
         transport: Arc::clone(transport),
         mime_type: mime_type.to_owned(),
-        config,
         active_queue: Mutex::new(placeholder_queue),
     };
 
@@ -1033,7 +957,6 @@ async fn prepare_progressive_stream(
     transport: &Arc<dyn HttpTransport>,
     url: &Url,
     mime_type: &str,
-    config: StreamConfig,
 ) -> Result<PreparedStream, PlayerError> {
     let response = fetch_checked(transport, url, None, None).await?;
     let total_len = response.content_length;
@@ -1048,7 +971,7 @@ async fn prepare_progressive_stream(
     let mut prebuffered = 0_usize;
     let mut eof = false;
 
-    while prebuffered < config.prebuffer_bytes {
+    while prebuffered < PREBUFFER_BYTES {
         match chunks.next().await {
             Some(Ok(chunk)) => {
                 prebuffered = prebuffered.saturating_add(chunk.len());
@@ -1123,13 +1046,12 @@ async fn prepare_progressive_stream(
 pub async fn prepare_stream(
     transport: &Arc<dyn HttpTransport>,
     stream: &AudioStream,
-    config: StreamConfig,
 ) -> Result<PreparedStream, PlayerError> {
     let url = validate_media_url(&stream.url)?;
     if stream.protocol == StreamProtocol::Hls {
-        prepare_hls_stream(transport, &url, &stream.mime_type, config).await
+        prepare_hls_stream(transport, &url, &stream.mime_type).await
     } else {
-        prepare_progressive_stream(transport, &url, &stream.mime_type, config).await
+        prepare_progressive_stream(transport, &url, &stream.mime_type).await
     }
 }
 
