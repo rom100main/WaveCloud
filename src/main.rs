@@ -79,7 +79,7 @@ fn main() {
             let options = WindowOptions {
                 #[cfg(target_os = "linux")]
                 app_id: Some("soundcumulus".into()),
-                window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+                window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
                     None,
                     size(px(1440.), px(900.)),
                     cx,
