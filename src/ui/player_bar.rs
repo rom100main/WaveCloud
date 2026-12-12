@@ -1,5 +1,5 @@
-//! Self-contained bottom `PlayerBarView` entity subscribing to
-//! `PlaybackController` so 10 Hz playback ticks redraw only the player bar.
+//! Self-contained bottom `PlayerBarView` entity subscribing
+//! to `PlaybackController` so 10 Hz playback ticks redraw only the player bar.
 use gpui_kit::assets::IconName;
 use gpui_kit::base::Disableable;
 use gpui_kit::component::{

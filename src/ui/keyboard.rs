@@ -1,5 +1,5 @@
-//! Pure keyboard region/cursor state machine ([`KeyboardNavigation`]) and
-//! GPUI action bindings for [`WorkspaceView`].
+//! Pure keyboard region/cursor state machine ([`KeyboardNavigation`])
+//! and GPUI action bindings for [`WorkspaceView`].
 use gpui_kit::{
     App, Context, Div, Focusable, InteractiveElement, KeyBinding, ScrollStrategy, Stateful, Window,
 };

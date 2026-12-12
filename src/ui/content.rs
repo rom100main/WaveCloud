@@ -1,5 +1,6 @@
-//! Main scrollable content area rendering Home, Feed, Search, Library,
-//! Playlist, Artist, and Track Detail views with semantic `gpui-kit` widgets.
+//! Main scrollable content area rendering
+//! Home, Feed, Search, Library, Playlist, Artist, and Track Detail views
+//! with semantic `gpui-kit` widgets.
 use gpui_kit::base::StyledExt;
 use gpui_kit::component::{
     ActiveTheme,

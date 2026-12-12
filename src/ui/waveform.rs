@@ -1,5 +1,5 @@
-//! Cached `canvas` waveform painter, comment timeline engine, and isolated
-//! `DetailWaveformView` entity for track detail pages.
+//! Cached `canvas` waveform painter, comment timeline engine,
+//! and isolated `DetailWaveformView` entity for track detail pages.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -175,8 +175,7 @@ impl CachedWaveform {
     }
 }
 
-/// Renders a single comment row with clickable author avatar, username, and
-/// timestamp seek link.
+/// Renders a single comment row with clickable author avatar, username, and timestamp seek link.
 pub(super) fn render_comment_row<V: 'static>(
     comment: &Comment,
     index: usize,
@@ -257,8 +256,8 @@ pub(super) fn render_comment_row<V: 'static>(
         )
 }
 
-/// Paints the cached waveform bars and comment markers in a single GPUI
-/// `canvas` element scaling cleanly with any rem zoom level.
+/// Paints the cached waveform bars and comment markers
+/// in a single GPUI `canvas` element scaling cleanly with any rem zoom level.
 pub(super) fn render_waveform_canvas(
     waveform: &CachedWaveform,
     height: Rems,

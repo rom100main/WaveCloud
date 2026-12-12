@@ -1,5 +1,5 @@
-//! Pure bounded [`NavigationHistory`] ring buffer (with O(1) `Arc<[T]>`
-//! snapshots) and `WorkspaceView` page navigation commands.
+//! Pure bounded [`NavigationHistory`] ring buffer (with O(1) `Arc<[T]>` snapshots)
+//! and `WorkspaceView` page navigation commands.
 use std::collections::VecDeque;
 
 use gpui_kit::{App, Context, ListOffset, Window};

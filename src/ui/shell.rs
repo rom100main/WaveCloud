@@ -1,5 +1,5 @@
-//! Root desktop shell: top `TitleBar`, sidebar, queue pane, and `Render` for
-//! [`WorkspaceView`].
+//! Root desktop shell:
+//! top `TitleBar`, sidebar, queue pane, and `Render` for [`WorkspaceView`].
 use gpui_kit::assets::IconName;
 use gpui_kit::base::{Disableable, Selectable, StyledExt};
 use gpui_kit::component::{

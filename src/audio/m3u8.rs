@@ -1,5 +1,7 @@
-//! Pure M3U8 master & media playlist parser supporting `#EXTINF`,
-//! `#EXT-X-STREAM-INF` (`BANDWIDTH`, `CODECS`), `#EXT-X-MAP`, and
+//! Pure M3U8 master & media playlist parser supporting
+//! `#EXTINF`,
+//! `#EXT-X-STREAM-INF` (`BANDWIDTH`, `CODECS`),
+//! `#EXT-X-MAP`, and
 //! `#EXT-X-BYTERANGE`.
 use std::time::Duration;
 

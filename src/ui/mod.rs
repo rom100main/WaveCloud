@@ -1,8 +1,7 @@
 //! Desktop UI workspace composed of isolated GPUI entities and pure modules.
 //!
-//! Entities: [`WorkspaceView`], [`PlaybackController`], [`PlayerBarView`], and
-//! [`DetailWaveformView`]. Pure modules: [`NavigationHistory`],
-//! [`KeyboardNavigation`], and `CatalogProjection`.
+//! Entities: [`WorkspaceView`], [`PlaybackController`], [`PlayerBarView`], and [`DetailWaveformView`].
+//! Pure modules: [`NavigationHistory`], [`KeyboardNavigation`], and `CatalogProjection`.
 mod buttons;
 mod catalog;
 mod content;
@@ -625,9 +624,10 @@ impl WorkspaceView {
 
     // --- Authentication ---
 
-    /// Attempts to restore a previously saved session without instantiating an
-    /// embedded `WebView`. Returns `true` if a saved token was found and
-    /// connection started.
+    /// Attempts to restore a previously saved session
+    /// without instantiating an embedded `WebView`.
+    /// Returns `true` if a saved token was found
+    /// and connection started.
     pub fn restore_saved_session(&mut self, cx: &mut Context<Self>) -> bool {
         if let Ok(Some(token)) = load_token() {
             self.connect(token, cx);

@@ -905,8 +905,8 @@ impl SoundCloudClient {
         Ok(users)
     }
 
-    /// Returns an async stream yielding pages of favorited tracks. Dropping the
-    /// stream immediately cancels any in-flight page request.
+    /// Returns an async stream yielding pages of favorited tracks.
+    /// Dropping the stream immediately cancels any in-flight page request.
     pub fn favorites_stream(
         &self,
         token: OAuthToken,
@@ -989,8 +989,8 @@ impl SoundCloudClient {
         Ok(comments)
     }
 
-    /// Fetches comments for a track, dynamically discovering `SoundCloud`'s
-    /// public web `client_id` once per session.
+    /// Fetches comments for a track,
+    /// dynamically discovering `SoundCloud`'s public web `client_id` once per session.
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, authorization, or decoding failure.
@@ -1033,8 +1033,9 @@ impl SoundCloudClient {
     /// Resolves a transcoding endpoint into a playable [`AudioStream`] URL.
     ///
     /// # Errors
-    /// Returns [`ApiError`] if the transcoding URL or resolved media URL is
-    /// untrusted, or if the API request fails.
+    /// Returns [`ApiError`] if the transcoding URL
+    /// or resolved media URL is untrusted,
+    /// or if the API request fails.
     pub async fn resolve_transcoding(
         &self,
         token: &OAuthToken,

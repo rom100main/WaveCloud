@@ -1,13 +1,14 @@
-//! High-level audio player backed directly by `rodio` and bounded HLS /
-//! progressive streams with explicit seek outcomes and error reporting.
+//! High-level audio player backed directly by `rodio`
+//! and bounded HLS / progressive streams
+//! with explicit seek outcomes and error reporting.
 use std::time::Duration;
 
 use super::PlayerError;
 use super::stream::{ActiveStream, AudioSource, PreparedStream, StreamState, prepare_stream};
 use crate::soundcloud::{self, ApiError, OAuthToken, SoundCloudClient, Track};
 
-/// Explicit result of a [`Player::seek`] call so callers can keep scrubber
-/// position and comment timelines in sync without snap-back.
+/// Explicit result of a [`Player::seek`] call so callers can keep scrubber position
+/// and comment timelines in sync without snap-back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SeekOutcome {
     /// Output seeked cleanly to the requested position.
@@ -198,13 +199,13 @@ impl Player {
             && self.stream_status() == Some(StreamState::Eof)
     }
 
-    /// Seeks playback to `target`, using instant `#EXTINF` segment
-    /// repositioning for HLS streams and in-place / rebuilt seeking for
-    /// progressive streams.
+    /// Seeks playback to `target`,
+    /// using instant `#EXTINF` segment repositioning for HLS streams
+    /// and in-place / rebuilt seeking for progressive streams.
     ///
     /// # Errors
-    /// Returns [`PlayerError`] if repositioning an HLS segment or reopening
-    /// audio output fails.
+    /// Returns [`PlayerError`] if repositioning an HLS segment
+    /// or reopening audio output fails.
     pub fn seek(&mut self, target: Duration) -> Result<SeekOutcome, PlayerError> {
         let was_paused = self.output.as_ref().is_some_and(rodio::Player::is_paused);
         match &self.stream {

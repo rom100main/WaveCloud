@@ -1,8 +1,8 @@
 //! Bounded HLS and progressive audio streaming.
 //!
 //! HLS streams use a segment-indexed 16 MB cache, 2 MB read-ahead queue,
-//! transient segment retries, and instant `#EXTINF` repositioning. Progressive
-//! downloads write to an unlinked temp file with HTTP `Range` seek support.
+//! transient segment retries, and instant `#EXTINF` repositioning.
+//! Progressive downloads write to an unlinked temp file with HTTP `Range` seek support.
 use std::collections::{HashMap, VecDeque};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Condvar, Mutex};
@@ -706,8 +706,8 @@ impl ProgressiveStreamHandle {
         self.shared.set_status(StreamState::Cancelled);
     }
 
-    /// Rebuilds a fresh `rodio::Decoder` over the same backing store (used if
-    /// in-place seek needs a known length after download completes).
+    /// Rebuilds a fresh `rodio::Decoder` over the same backing store
+    /// (used if in-place seek needs a known length after download completes).
     ///
     /// # Errors
     /// Returns [`PlayerError::UnsupportedFormat`] if decoding fails.

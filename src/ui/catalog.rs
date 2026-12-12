@@ -1,5 +1,5 @@
-//! Pure [`CatalogProjection`] (row projection + scroll-preserving diffing) and
-//! async `SoundCloudClient` catalog loaders on [`WorkspaceView`].
+//! Pure [`CatalogProjection`] (row projection + scroll-preserving diffing)
+//! and async `SoundCloudClient` catalog loaders on [`WorkspaceView`].
 use std::collections::HashSet;
 use std::future::Future;
 use std::hash::Hash;
@@ -111,8 +111,8 @@ fn hash_optional_str(value: Option<&str>) -> Option<u64> {
     })
 }
 
-/// Pure projection engine converting browse + library state into virtualized
-/// list rows and minimal `ListState` updates.
+/// Pure projection engine converting browse + library state
+/// into virtualized list rows and minimal `ListState` updates.
 #[derive(Default)]
 pub(super) struct CatalogProjection {
     rows: Vec<ContentRow>,

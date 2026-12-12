@@ -1,5 +1,5 @@
-//! Non-visual `PlaybackController` GPUI entity owning audio playback, queue
-//! state, play ordering, and the on-demand 10 Hz playback clock.
+//! Non-visual `PlaybackController` GPUI entity owning
+//! audio playback, queue state, play ordering, and the on-demand 10 Hz playback clock.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
