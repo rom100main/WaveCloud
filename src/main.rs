@@ -100,7 +100,7 @@ fn main() {
                     return;
                 }
             };
-            if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
+            let open = gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("WaveCloud");
                 let view = cx.new(|cx| ui::WorkspaceView::new(client, window, cx));
                 view.update(cx, |view, cx| {
@@ -109,10 +109,14 @@ fn main() {
                     }
                 });
                 view
-            }) {
-                eprintln!("Could not open WaveCloud: {error}");
-                return;
-            }
-            cx.activate(true);
+            });
+            cx.spawn(async move |cx| {
+                if let Err(error) = open.await {
+                    eprintln!("Could not open WaveCloud: {error}");
+                    return;
+                }
+                cx.update(|cx| cx.activate(true));
+            })
+            .detach();
         });
 }
