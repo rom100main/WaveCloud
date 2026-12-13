@@ -1,8 +1,8 @@
-# SoundCumulus
+# WaveCloud
 
 A minimal dark desktop SoundCloud client built with Rust and GPUI Kit.
 
-SoundCumulus lets you browse your SoundCloud feed, search tracks, artists, and playlists, explore your library, and listen with a SoundCloud-style waveform player and timed comments. 
+WaveCloud lets you browse your SoundCloud feed, search tracks, artists, and playlists, explore your library, and listen with a SoundCloud-style waveform player and timed comments. 
 
 ## Features
 
@@ -15,11 +15,11 @@ SoundCumulus lets you browse your SoundCloud feed, search tracks, artists, and p
 
 ## Download
 
-Download SoundCumulus from [GitHub Releases](https://github.com/rom100main/SoundCumulus/releases).
+Download WaveCloud from [GitHub Releases](https://github.com/rom100main/WaveCloud/releases).
 
 ## Support
 
-For bug reports and feature requests, [open an issue on GitHub](https://github.com/rom100main/SoundCumulus/issues).
+For bug reports and feature requests, [open an issue on GitHub](https://github.com/rom100main/WaveCloud/issues).
 
 ## Changelog
 
@@ -31,7 +31,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the development setup, packaging inst
 
 ## Licensing
 
-SoundCumulus's original source code and artwork are licensed under the [MIT License](LICENSE).
+WaveCloud's original source code and artwork are licensed under the [MIT License](LICENSE).
 Release binaries are also conveyed under the MIT License.
 Third-party dependencies and bundled assets retain their own licenses, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 

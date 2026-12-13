@@ -24,7 +24,7 @@ If applicable, paste the full error message including stack trace.
 **Environment**
 
 - OS: [e.g. macOS, Windows, Linux]
-- SoundCumulus version: [e.g. 0.1.0]
+- WaveCloud version: [e.g. 0.1.0]
 
 **Additional context**  
 Add any other context about the problem here.

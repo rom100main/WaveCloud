@@ -1,9 +1,9 @@
 #[cfg(target_os = "windows")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.ico");
-    println!("cargo:rerun-if-changed=packaging/icons/soundcumulus.rc");
+    println!("cargo:rerun-if-changed=packaging/icons/wavecloud.ico");
+    println!("cargo:rerun-if-changed=packaging/icons/wavecloud.rc");
     embed_resource::compile(
-        "packaging/icons/soundcumulus.rc",
+        "packaging/icons/wavecloud.rc",
         embed_resource::ParamsIncludeDirs(["."]),
     )
     .manifest_required()

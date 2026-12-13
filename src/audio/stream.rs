@@ -319,7 +319,7 @@ impl HlsStreamHandle {
         let client = self.client.clone();
 
         std::thread::Builder::new()
-            .name("soundcumulus-hls".into())
+            .name("wavecloud-hls".into())
             .spawn(move || {
                 for index in start_index..playlist.segments.len() {
                     if queue.status() != StreamState::Active {
@@ -967,7 +967,7 @@ async fn prepare_progressive_stream(
     } else {
         let worker = Arc::clone(&shared);
         if std::thread::Builder::new()
-            .name("soundcumulus-progressive".into())
+            .name("wavecloud-progressive".into())
             .spawn(move || {
                 while worker.status() == StreamState::Active {
                     match futures::executor::block_on(chunks.next()) {

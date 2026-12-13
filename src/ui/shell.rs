@@ -337,9 +337,9 @@ impl Render for WorkspaceView {
             .id("keyboard-root")
             .size_full()
             .key_context(if self.keyboard_focus.is_focused(window) {
-                "SoundCumulus ListNavigation"
+                "WaveCloud ListNavigation"
             } else {
-                "SoundCumulus"
+                "WaveCloud"
             })
             .track_focus(&self.keyboard_focus)
             .on_mouse_down(

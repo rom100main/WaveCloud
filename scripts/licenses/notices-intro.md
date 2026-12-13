@@ -1,6 +1,6 @@
-# SoundCumulus Third-Party Notices
+# WaveCloud Third-Party Notices
 
-SoundCumulus includes third-party software and assets under a variety of open-source
+WaveCloud includes third-party software and assets under a variety of open-source
 licenses. This file records the components, their copyright notices, and the
 license text under which each is distributed.
 

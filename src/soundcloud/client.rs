@@ -101,7 +101,7 @@ fn shared_tokio_runtime() -> Result<&'static tokio::runtime::Runtime, ApiError> 
         .get_or_init(|| {
             tokio::runtime::Builder::new_multi_thread()
                 .worker_threads(2)
-                .thread_name("soundcumulus-net")
+                .thread_name("wavecloud-net")
                 .enable_all()
                 .build()
                 .map_err(|_| ())
@@ -395,7 +395,7 @@ impl SoundCloudClient {
             }
         });
         let http = reqwest::Client::builder()
-            .user_agent("SoundCumulus/0.1")
+            .user_agent("WaveCloud/0.1")
             .connect_timeout(CONNECT_TIMEOUT)
             .read_timeout(READ_TIMEOUT)
             .redirect(redirect_policy)

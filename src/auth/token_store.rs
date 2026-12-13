@@ -6,7 +6,7 @@ use super::LoginError;
 use crate::soundcloud::OAuthToken;
 
 fn token_paths() -> Option<(PathBuf, PathBuf)> {
-    let base = dirs::data_local_dir()?.join("SoundCumulus");
+    let base = dirs::data_local_dir()?.join("WaveCloud");
     Some((base.join("session.token"), base.join("webview")))
 }
 

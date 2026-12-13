@@ -57,8 +57,8 @@ scripts/licenses/check.sh
 
 1. Clone the repository:
     ```bash
-    git clone https://github.com/rom100main/SoundCumulus.git
-    cd SoundCumulus
+    git clone https://github.com/rom100main/WaveCloud.git
+    cd WaveCloud
     ```
 
 2. Build the project:

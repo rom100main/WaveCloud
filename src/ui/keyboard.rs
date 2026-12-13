@@ -14,7 +14,7 @@ use crate::soundcloud::{Playlist, Track};
 #[allow(clippy::derive_partial_eq_without_eq)]
 mod action_defs {
     gpui_kit::actions!(
-        sound_cumulus,
+        wave_cloud,
         [
             TogglePlayback,
             MoveSelectionUp,
@@ -248,9 +248,9 @@ impl KeyboardNavigation {
 
 #[must_use]
 pub(super) fn shortcut_bindings() -> Vec<KeyBinding> {
-    let list = Some("SoundCumulus && !Input");
-    let app = Some("SoundCumulus");
-    let search = Some("SoundCumulus > Input");
+    let list = Some("WaveCloud && !Input");
+    let app = Some("WaveCloud");
+    let search = Some("WaveCloud > Input");
     macro_rules! primary {
         ($key:literal, $action:expr, $ctx:expr) => {
             [
@@ -259,7 +259,7 @@ pub(super) fn shortcut_bindings() -> Vec<KeyBinding> {
             ]
         };
     }
-    let nav_list = Some("SoundCumulus && ListNavigation && !Input");
+    let nav_list = Some("WaveCloud && ListNavigation && !Input");
     let mut bindings = vec![
         KeyBinding::new("space", TogglePlayback, list),
         KeyBinding::new("up", MoveSelectionUp, list),

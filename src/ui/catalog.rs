@@ -282,7 +282,7 @@ pub(super) async fn fetch_track_details(
         futures::join!(client.waveform(&track), client.comments(&token, &track.id),);
     #[cfg(debug_assertions)]
     if let Err(err) = &comments {
-        eprintln!("[soundcumulus] comments error for {}: {err:?}", track.id);
+        eprintln!("[wavecloud] comments error for {}: {err:?}", track.id);
     }
     (waveform.unwrap_or_default(), comments.unwrap_or_default())
 }

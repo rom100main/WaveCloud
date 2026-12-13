@@ -78,7 +78,7 @@ fn main() {
             });
             let options = WindowOptions {
                 #[cfg(target_os = "linux")]
-                app_id: Some("soundcumulus".into()),
+                app_id: Some("wavecloud".into()),
                 window_bounds: Some(WindowBounds::Maximized(Bounds::centered(
                     None,
                     size(px(1440.), px(900.)),
@@ -96,12 +96,12 @@ fn main() {
             let client = match SoundCloudClient::new() {
                 Ok(client) => client,
                 Err(error) => {
-                    eprintln!("Could not initialize SoundCumulus network client: {error}");
+                    eprintln!("Could not initialize WaveCloud network client: {error}");
                     return;
                 }
             };
             if let Err(error) = gpui_kit::open_window(options, cx, |window, cx| {
-                window.set_window_title("SoundCumulus");
+                window.set_window_title("WaveCloud");
                 let view = cx.new(|cx| ui::WorkspaceView::new(client, window, cx));
                 view.update(cx, |view, cx| {
                     if !view.restore_saved_session(cx) {
@@ -110,7 +110,7 @@ fn main() {
                 });
                 view
             }) {
-                eprintln!("Could not open SoundCumulus: {error}");
+                eprintln!("Could not open WaveCloud: {error}");
                 return;
             }
             cx.activate(true);

@@ -1,10 +1,10 @@
-# Canonical inventory of non-Cargo assets embedded in or distributed with SoundCumulus.
+# Canonical inventory of non-Cargo assets embedded in or distributed with WaveCloud.
 # The asset sections of THIRD-PARTY-NOTICES.md are derived from assets/licenses.toml,
 # which is validated by scripts/licenses/check_assets.py.
 #
 # Field notes:
 #   paths         repo-relative file/glob patterns covered by this entry
-#   source        upstream URL, or "first-party" for original SoundCumulus assets
+#   source        upstream URL, or "first-party" for original WaveCloud assets
 #   revision      immutable upstream license-evidence identifier where available
 #   license       SPDX expression from deny.toml [licenses].allow
 #   license_file  path to the retained, exact license text
@@ -15,9 +15,9 @@
 # --- First-party assets
 
 [[asset]]
-id = "soundcumulus-app-icons"
+id = "wavecloud-app-icons"
 kind = "artwork"
-name = "SoundCumulus application icon"
+name = "WaveCloud application icon"
 author = "rom100main"
 copyright = "Copyright (c) 2026 rom100main"
 source = "first-party"

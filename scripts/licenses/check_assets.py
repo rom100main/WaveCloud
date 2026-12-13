@@ -238,7 +238,7 @@ def write_markdown(assets: list[dict[str, Any]], destination: Path) -> None:
         "## Bundled assets",
         "",
         "This section lists non-Cargo assets embedded in or distributed with",
-        "SoundCumulus. It is generated from `assets/licenses.toml`; do not edit it",
+        "WaveCloud. It is generated from `assets/licenses.toml`; do not edit it",
         "by hand.",
         "",
     ]
@@ -266,7 +266,7 @@ def write_markdown(assets: list[dict[str, Any]], destination: Path) -> None:
             if revision:
                 lines.append(f"- Revision: {revision}")
         else:
-            lines.append("- Source: first-party (SoundCumulus)")
+            lines.append("- Source: first-party (WaveCloud)")
         if license_file:
             lines.append(f"- License text: {license_file}")
         license_evidence = asset.get("license_evidence")
