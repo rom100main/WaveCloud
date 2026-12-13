@@ -1,9 +1,9 @@
 [Desktop Entry]
 Type=Application
-Name=SoundCumulus
+Name=WaveCloud
 Comment=A desktop SoundCloud client
-Exec=soundcumulus
-Icon=soundcumulus
-StartupWMClass=soundcumulus
+Exec=wavecloud
+Icon=wavecloud
+StartupWMClass=wavecloud
 Terminal=false
 Categories=AudioVideo;Audio;Player;
