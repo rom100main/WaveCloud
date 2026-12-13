@@ -52,6 +52,15 @@ wry = "0.57.4"
 [target."cfg(windows)".build-dependencies]
 embed-resource = "3.0.12"
 
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[profile.release]
+strip = true
+
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 nursery = { level = "deny", priority = -1 }
