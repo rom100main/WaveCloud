@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0] - 2026-12-26
+
+### Added
+
+- **Automatic updates**: Signed in-app updates via `cargo-packager-updater` using a GitHub Pages manifest (`latest.json`), with background checks, download progress and **Restart to update** controls in the title bar, and a GitHub Releases fallback for externally managed Linux installs.
+
+### Changed
+
+- **Desktop binary name**: Renamed the desktop executable to `wavecloud-app`.
+
 ## [0.1.0] - 2026-12-13
 
 Initial release of WaveCloud, a minimal dark desktop SoundCloud client built with Rust and GPUI Kit.
