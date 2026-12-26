@@ -33,6 +33,7 @@ signing-identity = "-"
 
 [dependencies]
 bytes = "1.12.2"
+cargo-packager-updater = "0.2.3"
 conv = "0.3.3"
 dirs = "7.0.0"
 fastrand = "2.5.0"
@@ -48,6 +49,10 @@ tempfile = "3.27.0"
 tokio = { version = "1.54.2", features = ["rt", "rt-multi-thread", "sync", "time"] }
 url = "2.5.9"
 wry = "0.57.4"
+
+[dev-dependencies]
+base64 = "0.23"
+minisign = "0.10"
 
 [target."cfg(windows)".build-dependencies]
 embed-resource = "3.0.12"

@@ -7,6 +7,7 @@ mod audio;
 mod auth;
 mod soundcloud;
 mod ui;
+mod update;
 
 use gpui_kit::{
     AppContext, AssetSource, Bounds, Result, SharedString, TitlebarOptions, WindowBounds,
@@ -17,6 +18,7 @@ use soundcloud::SoundCloudClient;
 gpui_kit::assets::icon_assets!(
     ExtraIcons,
     [
+        Download,
         LogOut,
         Music,
         Repeat,
@@ -65,6 +67,7 @@ fn main() {
         .with_http_client(std::sync::Arc::new(reqwest_client::ReqwestClient::new()))
         .run(|cx| {
             gpui_kit::init(cx);
+            update::init(cx);
             ui::init_shortcuts(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             // SoundCloud's orange is the product accent; the rest uses semantic theme roles.

@@ -360,6 +360,7 @@ pub struct WorkspaceView {
     playback: Entity<PlaybackController>,
     player_bar: Entity<PlayerBarView>,
     detail_waveform: Entity<DetailWaveformView>,
+    update_control: Option<Entity<shell::UpdateControl>>,
     keyboard_focus: FocusHandle,
     sidebar_scroll: UniformListScrollHandle,
     queue_scroll: UniformListScrollHandle,
@@ -379,6 +380,8 @@ impl WorkspaceView {
         let playback = cx.new(|_| PlaybackController::new(client.clone()));
         let player_bar = cx.new(|cx| PlayerBarView::new(playback.clone(), window, cx));
         let detail_waveform = cx.new(|cx| DetailWaveformView::new(playback.clone(), window, cx));
+        let update_control = crate::update::Updater::get(cx)
+            .map(|updater| cx.new(|cx| shell::UpdateControl::new(updater, cx)));
 
         let search_sub =
             cx.subscribe_in(
@@ -457,6 +460,7 @@ impl WorkspaceView {
             playback,
             player_bar,
             detail_waveform,
+            update_control,
             keyboard_focus,
             sidebar_scroll: UniformListScrollHandle::new(),
             queue_scroll: UniformListScrollHandle::new(),
