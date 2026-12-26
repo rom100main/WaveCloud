@@ -2,7 +2,7 @@
 Type=Application
 Name=WaveCloud
 Comment=A desktop SoundCloud client
-Exec=wavecloud
+Exec=wavecloud-app
 Icon=wavecloud
 StartupWMClass=wavecloud
 Terminal=false

@@ -97,12 +97,12 @@ mod tests {
     fn detects_enclosing_macos_app_bundle() {
         assert_eq!(
             macos_app_bundle(Path::new(
-                "/Applications/WaveCloud.app/Contents/MacOS/wavecloud"
+                "/Applications/WaveCloud.app/Contents/MacOS/wavecloud-app"
             )),
             Some(PathBuf::from("/Applications/WaveCloud.app"))
         );
         assert_eq!(
-            macos_app_bundle(Path::new("/usr/local/bin/wavecloud")),
+            macos_app_bundle(Path::new("/usr/local/bin/wavecloud-app")),
             None
         );
     }

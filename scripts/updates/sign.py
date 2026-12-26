@@ -10,6 +10,20 @@ import tarfile
 from generate_manifest import bundles
 
 
+def normalize_bundle(directory, canonical_name):
+    """Move cargo-packager's `<stem>-app_...` output to the canonical `<stem>_...` filename."""
+    stem, sep, rest = canonical_name.partition("_")
+    bundle = directory / canonical_name
+    if not sep:
+        return bundle
+    packaged = directory / f"{stem}-app_{rest}"
+    if packaged.is_file():
+        if bundle.exists():
+            bundle.unlink()
+        packaged.rename(bundle)
+    return bundle
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", required=True)
@@ -22,14 +36,16 @@ def main():
     version = args.tag.removeprefix("v")
     name, _ = bundles(version)[args.platform]
     directory = Path("target") / args.target / "release"
-    bundle = directory / name
 
     if args.platform.startswith("macos-"):
+        bundle = directory / name
         app_bundle = directory / "WaveCloud.app"
         if not app_bundle.is_dir():
             raise FileNotFoundError(app_bundle)
         with tarfile.open(bundle, "w:gz") as archive:
             archive.add(app_bundle, arcname="WaveCloud.app")
+    else:
+        bundle = normalize_bundle(directory, name)
 
     if not bundle.is_file():
         raise FileNotFoundError(bundle)
